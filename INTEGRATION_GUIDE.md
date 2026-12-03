@@ -20,47 +20,53 @@ The native Apple client's duress action plans are not part of this JavaScript va
 
 This option controls app access. The existing vault is still passphrase encrypted, and this feature is not tamper-resistant licensing against someone who controls the host or modifies the app. Browsers, NFC, Linux desktop, and Windows desktop do not expose continuous presence in this implementation. Browser PRF support depends on both the browser and the authenticator; unsupported combinations report an error instead of falling back silently. Browser and desktop credentials have different RP scopes and must be enrolled separately.
 
-The macOS build bundles `NoctweaveSecurityKeyBridge`, built from `../NoctweaveSecurityKeys` in the parent Noctweave checkout. Alternatively, set `NOCTWEAVE_SECURITY_KEYS_PACKAGE` to that package's absolute path. A full Xcode installation with Swift 6.1 or later is required. The package includes the official YubiKit Swift 1.3.0 library source and a documented read-only USB attachment accessor; it does not configure/reset your key or implement PIV/OTP.
+The macOS build bundles `NoctweaveSecurityKeyBridge`, built from `../NoctweaveSecurityKeys` in the parent Noctweave checkout. Alternatively, set `NOCTWEAVE_SECURITY_KEYS_PACKAGE` to that package's absolute path. A full Xcode installation with Swift 6.1 or later is required. The package includes the official YubiKit Swift 1.5.0 library source and a documented read-only USB attachment accessor. The bridge handles local FIDO unlock and attachment presence.
 
 NoctweaveJS remains Apache-2.0 licensed. The separately bundled helper is AGPL-3.0-or-later and includes YubiKit's Apache-2.0 license and notices. Distributions must also provide the corresponding helper source as required by its license. No key credential or unlock operation changes Noctweave protocol identities or messaging encryption.
 
-## Experimental calls
+## Experimental one-to-one calls
 
-Call setup requires the full `NoctweaveCryptoSuite`: WebCrypto supplies
-AES-GCM/HKDF while the checked-in liboqs WASM adapter supplies ML-KEM-768.
-Plain `WebCryptoPrimitives` intentionally cannot create or answer a call.
+Enable Call v2 after wiring capture, playback and a media transport. Both peers
+advertise `nw.call@2` and `org.noctweave.call/signal:2.0` on an authenticated
+Direct v5 relationship. Use the WASM adapter's `ML-KEM-1024/ML-DSA-87` profile
+and WebCrypto for SHA-384, HKDF-SHA-384, and AES-256-GCM.
 
 ```js
-const local = enableCallV1(createProtocolCapabilityManifest());
-if (!supportsCallV1(local) || !supportsCallV1(peerManifest)) {
-  throw new Error("Calls were not negotiated");
+const local = enableCallV2(createProtocolCapabilityManifest());
+if (!supportsCallV2(local) || !supportsCallV2(peerManifest)) {
+  throw new Error("Both peers must support Call v2");
 }
 
-const pending = await createPendingCallOfferV1({
-  crypto: suite,
+const initiatorRole = "initiator";
+const pqc = await NoctweaveOQSWasmAdapter.fromFactoryForProfile(createOQSWasm, "ML-KEM-1024/ML-DSA-87");
+const crypto = new NoctweaveCryptoSuite({ pqc });
+const pending = await createPendingCallOfferV2({
+  crypto,
+  relationshipBinding: await directState.callRelationshipBinding(initiatorRole),
   tracks: [{
     trackID: 1,
     mediaKind: "audio",
     direction: "sendReceive",
-    codecs: [callCodecV1.opus]
+    codecs: [callCodecV2.opus]
   }],
   candidates: [transportCandidate]
 });
 
-const content = createCallSignalEncodedContentV1(pending.offerSignal);
-// Send `content` as an ordinary direct-v4 encrypted application event.
+const offer = await directState.sealCallSignal(pending.offerSignal, initiatorRole);
 ```
 
-The peer uses `answerCallOfferV1`; the initiator uses
-`acceptCallAnswerV1`. `CallMediaSenderV1` and `CallMediaReceiverV1` then seal
-already encoded codec frames into fixed buckets and enforce directional epoch
-keys plus replay windows. A product must supply capture/playback and WebRTC,
-datagram, or WebSocket transport adapters. The package does not claim that an
-ordinary Noctweave message relay is a media relay.
+Commit the returned `offer.state` and `offer.wire` before sending the wire.
+The peer calls `openCallSignal` on its own session, selects parameters with
+`answerCallOfferV2`, and seals the answer on the state returned by opening the
+offer. The caller opens the answer and passes it to `acceptCallAnswerV2`.
+Either Direct v5 role may place a call.
 
-The Swift and JavaScript implementations consume the same `call_v1.json`
-canonical KDF/media vector. Full semantics are in the public
-[Call Protocol v1](https://github.com/luizwidmer/Noctweave/blob/main/NoctweaveDocumentation/call_protocol_v1.md).
+`CallMediaSenderV2` and `CallMediaReceiverV2` protect encoded codec bytes in
+fixed buckets with directional epoch keys and replay windows. Media adapters
+can carry those bytes over WebRTC, datagrams, or WebSockets.
+
+Both SDKs consume `call_v2.json` for canonical KDF and media conformance.
+See the [Call v2 protocol specification](https://github.com/luizwidmer/Noctweave/blob/main/NoctweaveDocumentation/call_protocol_v2.md).
 
 ## Relay client
 
@@ -140,11 +146,12 @@ await relay.releaseNetHostObject({
 
 The client derives the lowercase SHA-256 object ID from the exact bytes,
 generates a 32-byte release capability and idempotency key, verifies the
-returned content address and byte count, and verifies the relay's Ed25519
-hosting receipt before reporting a stored or fetched object. Pass the
-32-byte key advertised by the selected relay as `expectedHostSigningPublicKey`
-to bind that receipt to the relay identity rather than merely verifying its
-self-described key. The default bounded request budget carries the full 1 MiB
+returned content address and byte count, and verifies the V2 ML-DSA-87
+hosting receipt with the bundled liboqs WASM verifier. Pass the independent
+2,592-byte key from the selected relay's verified identity as
+`expectedHostSigningPublicKey` to authenticate the host that issued the
+receipt. Serve the bundled JavaScript and WASM assets together when using
+the client in a browser. The default bounded request budget carries the full 1 MiB
 host-object profile after base64 and JSON expansion. Preserve
 `releaseCapability` in protected
 publisher state; the relay receives only its domain-separated digest until a
@@ -154,19 +161,24 @@ continued availability.
 
 ## Noctweb site data
 
-`nw.noctweb-data@1` gives verified sites a bounded document database without
-granting page code arbitrary SQL or relay credentials. Publisher tooling
-creates the fixed collection schema and seeds publisher-owned records:
+`nw.noctweb-data@2` gives verified sites a bounded document database. Operators
+provision a fresh site-data publisher key and fixed collection schema.
 
 ```js
 import {
-  NoctwebDataAccountAuthorityV1,
-  NoctwebDataPageCapabilityV1,
-  NoctwebDataPublisherAuthorityV1,
+  NoctwebDataAccountAuthorityV2,
+  NoctwebDataPageCapabilityV2,
+  NoctwebDataPublisherAuthorityV2,
+  NoctweaveCryptoSuite,
+  NoctweaveOQSWasmAdapter,
   NoctweaveRelayClient
 } from "@noctweave/js-client";
 
-const crypto = applicationNoctweaveCryptoSuite; // WebCrypto + liboqs WASM
+const pqc = await NoctweaveOQSWasmAdapter.fromFactoryForProfile(
+  bundledLiboqsFactory,
+  "ML-KEM-1024/ML-DSA-87"
+);
+const crypto = new NoctweaveCryptoSuite({ pqc });
 const provisioningRelay = new NoctweaveRelayClient("https://relay.example", {
   crypto,
   authToken: operatorSuppliedPublisherPassword
@@ -175,7 +187,7 @@ const collections = [
   { name: "catalog", readPolicy: "public", writePolicy: "publisher" },
   { name: "carts", readPolicy: "owner", writePolicy: "owner" }
 ];
-const publisher = await NoctwebDataPublisherAuthorityV1.generate({
+const publisher = await NoctwebDataPublisherAuthorityV2.generate({
   crypto,
   relaySuffix: ".atelier",
   siteLabel: "shop"
@@ -184,7 +196,7 @@ const database = await provisioningRelay.createNoctwebDatabase(
   await publisher.createDatabaseRequest(collections)
 );
 
-const account = await NoctwebDataAccountAuthorityV1.generate({
+const account = await NoctwebDataAccountAuthorityV2.generate({
   crypto,
   databaseID: database.databaseID
 });
@@ -193,7 +205,7 @@ await provisioningRelay.registerNoctwebAccount(
 );
 const relay = new NoctweaveRelayClient("https://relay.example", { crypto });
 const encryptionKey = crypto.randomBytes(32); // persist separately from relay state
-const data = await NoctwebDataPageCapabilityV1.create({
+const data = await NoctwebDataPageCapabilityV2.create({
   relay,
   account,
   origin: publisher.origin,
@@ -203,15 +215,15 @@ const data = await NoctwebDataPageCapabilityV1.create({
 await data.put("carts", "active", { sku: "tea", quantity: 2 });
 ```
 
-The Browser host must persist the account key pair in encrypted,
-rollback-aware state and inject only the resulting origin-bound capability as
-`window.noctweb.data`. Hosted JavaScript never receives the authority object,
-payload key, or operator password. Database creation is a separately
-configured, default-off relay capability. Creation and account registration
-require the publisher/access password; record operations do not. Every record
-payload is canonical AES-256-GCM ciphertext and every returned revision is
-verified against its retained publisher or ML-DSA account provenance before
-decryption.
+Both authorities sign with ML-DSA-87. SHA-384 derives the publisher ID,
+database ID, account ID, and the key identifier bound into each AES-256-GCM
+payload. Use fresh v2 publisher and account credentials for new databases.
+The browser host persists account key pairs in encrypted, rollback-aware
+state and injects only the origin-bound `window.noctweb.data` capability.
+Publisher tooling can export its v2 key pair for the same protected storage.
+The relay's default-off database creation and account registration require
+the publisher/access password. The capability checks each returned revision
+against its publisher or account signature before decryption.
 For public collections, `get` and `list` accept `ownerScope: "account"` for
 publisher-written records targeted to the current page account or
 `ownerScope: "global"` for the unowned namespace. The default remains global
@@ -224,7 +236,7 @@ not author-signed freshness evidence.
 Use `npm run smoke:noctweb-data -- https://relay.example .atelier` for a live
 publisher/account CRUD check after setting `NOCTWEAVE_RELAY_AUTH_TOKEN`.
 Exact policies, limits, and metadata exposure are documented in the
-[service specification](https://github.com/luizwidmer/Noctweave/blob/main/NoctweaveDocumentation/noctweb_data_service_v1.md).
+[service specification](https://github.com/luizwidmer/Noctweave/blob/main/NoctweaveDocumentation/noctweb_data_service_v2.md).
 
 Route creation returns relay-authoritative state. Enqueue accepts independently
 padded, end-to-end encrypted packets. Every synchronized packet carries a
@@ -368,9 +380,9 @@ Run a complete create/enqueue/sync/commit/teardown probe against a local relay:
 npm run smoke:relay -- --relay http://127.0.0.1:9340
 ```
 
-Against a relay started with realtime routes, rendezvous, and the explicit
-pairing-lobby switch, exercise a real two-client ML-KEM/ML-DSA approval and
-encrypted one-use-link transfer:
+The repository's historical transport smoke exercises the legacy lobby
+wire protocol against a disposable relay with realtime routes, rendezvous,
+and the explicit pairing-lobby switch enabled:
 
 ```sh
 npm run smoke:pairing-lobby -- --relay http://127.0.0.1:9340
@@ -378,83 +390,210 @@ npm run smoke:pairing-lobby -- --relay http://127.0.0.1:9340
 
 ## Pairwise contact establishment
 
-`createContactPairingInvitationV2` creates a short-lived, one-use PQ
-rendezvous. The invitation discloses no relationship identity or receive
-route. After the encrypted rendezvous is established, both sides exchange
-fresh relationship-scoped introductions and mutually confirm the transcript.
-Each introduction carries one disposable relationship authority, one
-`RelationshipEndpointBindingV4`, and pairwise routes. There is no global
-endpoint registry, generation log, checkpoint, or endpoint-revocation API.
+Create fresh relationships with the Direct v5 generation 2 workflow below.
+The browser and desktop apps use a separately authenticated enrollment and
+keep private pairing state and relay capabilities in their local encrypted
+vaults. Each participant creates its own relationship keys. A persona is a
+local display label.
 
-`NoctweaveBrowserPairingService.preparePairingParticipant` registers the fresh
-opaque receive route and retains all read, renewal, teardown, and payload
-secrets locally. A peer introduction receives only the send authority and the
-payload key needed for that relationship. The local persona label is never
-copied into the introduction: callers may supply an explicit relationship
-pseudonym, otherwise the service uses the fixed `Noctweave peer` label.
-
-The browser service exposes independent crash-resumable participant flows:
-
-1. The offerer calls `prepareOffererPairing`; the responder imports only its
-   invitation and calls `prepareResponderPairing`.
-2. Persist the returned `persona` after every call. Its pending record contains
-   only that participant's private state and an exact encrypted outbox.
-3. Publish each `outboundTransportFrames` entry without rebuilding it. After
-   durable relay acceptance, remove it with `acknowledgePairingOutbound`.
-4. Feed received rendezvous frames to `processPairingFrame`. After a restart,
-   call `resumePairing` and retry the unchanged outbox.
-5. Once mutual confirmation is complete, call `finalizePairing`, persist the
-   returned relationship, and submit its `rendezvousDeletionRequests`.
-6. If the flow is abandoned, call `cancelPairing` and submit the same bounded
-   lane-deletion requests.
-
-The checked-in browser shell performs this pump for either role, persists every
-returned participant state before continuing, resumes pending work after
-unlock/restart, and removes terminal pending state only after lane deletion is
-prepared. It checks the invitation's encoded relay before acceptance, polls an
-active rendezvous once per second, and automatically finalizes a mutually
-verified relationship. Its UI exposes share, copy, paste-and-pair, retry, and
-cancel actions without rendering pairing IDs, bearer capabilities, private
-keys, or the peer's local persona label. Raw invitation text is an advanced
-fallback rather than the primary workflow.
-
-When the relay advertises `nw.pairing-lobby@1`, the same screen can discover a
-currently visible peer by badge and request explicit approval. The shortcut is
-hidden behind capability discovery and falls back to the existing QR, share,
-file, and paste paths when the operator leaves the module disabled.
+The SDK retains Direct v4 wire decoders and verification for existing
+archives. Direct v4 invitation creation, relationship setup, and live
+delivery have been retired from the package entry point.
 
 Group access requests and welcome packages use bounded `.noctgroup` files by
 default. The browser validates the exact artifact prefix and UTF-8 payload
-before importing it. Web Share is used only after an explicit user action;
-otherwise the package is downloaded locally. Raw clipboard exchange remains a
-visible fallback because clipboard retention is controlled by the operating
-system.
+before importing it. Web Share is used only after an explicit user action.
+Raw clipboard exchange remains available for manual transfer.
 
-There is deliberately no `establishPairing` production helper: one process
-must never receive both participants' private relationship state.
+## Direct v5 bootstrap preview
 
-The browser and desktop shells store:
+`DirectV5Bootstrap.fromOQSWasmFactory(oqsFactory)` selects ML-KEM-1024 and
+ML-DSA-87 explicitly. Fresh relationships start at generation 2 using
+`nw.direct-v5.ml-kem-1024.ml-dsa-87.sha384.aes-256-gcm.attachments-v1`.
+`DirectV5Invitation.create({ initiatorAuthorityKey, responderAuthorityKey,
+issuedAt, expiresAt })` returns the private invitation bytes and their SHA-384
+digest. Times are Unix seconds and the invitation lasts at most ten minutes.
+Each peer obtains the expected digest independently through an authenticated
+exchange and calls `DirectV5Invitation.authenticate({ bytes, expectedDigest,
+initiatorAuthorityKey, responderAuthorityKey, now })` to get a verified
+`context`. Keep the invitation and handshake frames on confidential channels
+and reserve the invitation before sending any frame. Each peer supplies its
+own fresh `authority` and `endpoint` signing keypairs. Byte inputs and outputs
+are `Uint8Array` values.
 
-- a local persona label;
-- independent pairwise relationships;
-- one-use pending rendezvous state;
-- encrypted protocol state through `EncryptedNoctweaveStore`.
+1. The initiator calls `createOffer({ context, authority, endpoint })` and sends
+   `offer` while retaining `state`.
+2. The responder calls `answerOffer({ context, offer, authority, endpoint })`
+   and sends `answer` while retaining its own `state`.
+3. The initiator calls `finishOffer({ state, answer })` and sends `finish`,
+   keeping the returned replacement `state`.
+4. The responder calls `confirmFinish({ state, finish })`, verifies the
+   initiator, and returns `confirmation` and the responder's authenticated
+   result.
+5. The initiator calls `acceptConfirmation({ state, confirmation })`, which
+   returns its authenticated result after verifying the responder.
 
-They do not mint a persona-wide protocol key, provider identity, recovery
-authority, or cross-contact route identifier.
+Send each returned frame as exact canonical bytes. A failed validation keeps
+the pending state available for retry. Each state allows one operation at a
+time and can be cleared between operations with `discard(state)`. Pending
+state lives in memory for this preview. An authenticated result contains the
+role, ordered endpoint keys, transcript hash, and a 48-byte session root for
+the eventual durable relationship commit. The browser and desktop shells use
+the authenticated relay pairing flow below.
 
-## Durable pairwise messaging
+`DirectV5RelayEnrollment.create` packages a fresh invitation and an
+independent 32-byte carrier secret for confidential transfer. The peer calls
+`DirectV5RelayEnrollment.authenticate` with both independently authenticated
+authority pins and the separate SHA-384 digest of the exact artifact.
 
-`DurablePairwiseMessagingRuntimeV2` journals one relationship's encrypted
-events, exact retry packets, ratchets, route/lifecycle state, and receive cursor. Its
-rollback anchor is mandatory and relationship-local. Host-local policy is
-stored in that same monotonic relationship record; `blocked` is terminal and
-an older aggregate vault cannot restore it to accepted. This does not publish
-policy or create protocol identity. Completed histories, quarantines, retired-route evidence,
-and unused sessions compact without removing pending or in-flight dependencies.
-Transient relay failure remains retryable after any number of attempts, and a
-logical send is relay-accepted once at least one independently attempted route
-accepts its complete bundle.
+`DirectV5RelayPairing.create` uses a `NoctweaveRelayClient` over HTTPS with
+redirects disabled to keep relay capabilities scoped to the configured
+origin. WebSocket redirect behavior varies across supported WebViews. Tests
+can explicitly enable HTTP to a numeric loopback address. The runner requires
+caller-supplied `reserve(context, role)` and
+`record(evidence, confirmation, context)` callbacks. Resolve each callback after its
+durable write. The reserve callback makes the invitation one-use. The
+record callback receives authenticated evidence without the session root and
+stores any exact responder confirmation before the runner publishes it.
+Call `advance()` for one step
+and apply your polling and retry policy. Keep the same runner on a transient
+failure so it can retry cached append records verbatim. A process restart
+requires a fresh invitation for any incomplete exchange.
+
+`createBrowserDirectV5RelayPairing` in `client/direct-v5-enrollment.js`
+authenticates the artifact, generates the local endpoint key, and binds the
+runner to the unlocked host-anchored application vault. Its encrypted
+journal survives reopening and ordinary persona saves. Lock or burn
+invalidates the lease and aborts pending HTTP requests when observed by the
+runner. The binding atomically commits the authentication receipt and initial
+directional chains with the local endpoint signer. The responder's state
+becomes active after the relay acknowledges its exact confirmation append.
+The runner then uses `DirectV5RelayRouteExchange` to provision fresh opaque
+routes and verify the peer's endpoint-signed send grant through separate
+encrypted lanes. The vault commits both directions with the active session
+before the completed pairing returns proof metadata. Keep the same pairing
+runner for exact retries after an ambiguous route create or append.
+
+While the vault is unlocked, call `vault.listDirectV5Relationships()` to
+read the IDs, committed relay endpoint, and lease expiries of installed
+sessions without accessing route credentials or contacting the relay. Open
+an installed session through
+`vault.openDirectV5Messaging({relationshipId, relay, pqc})`. Call
+`prepareSend({messageId, payload})` with a stable uppercase
+UUID to store the new chain and exact packets, then call `resumeSend()`.
+After reopening the same anchored vault, call `resumeSend()` again to
+finish an interrupted publish. `maintainReceiveRoute()` extends a live local
+receive lease when at most six hours remain and publishes a signed update.
+Call it again after an interrupted renewal. The returned `status` is
+`"current"` when no extension is due, `"deferred"` when the signed update
+cannot be sent on the peer's current route, or `"renewed"` when the relay
+has accepted the update packets. Pass `{allowEarlyRenewal: true}` to
+request an extension before the six-hour window.
+`syncReceive({limit})` applies authenticated peer lease updates and commits
+receive state before acknowledging the relay. `snapshot()` retrieves its
+committed inbox after restart. Call `publishPendingReceipt()` after sync
+to publish the latest signed cumulative delivery receipt. Repeat the call
+after an interrupted publish. A sender retains up to 32 unconfirmed
+envelopes, including a pending send, until the peer confirms receipt.
+`snapshot().peerReceivedThrough` gives the highest confirmed message count.
+Call `acknowledgeReceived(through)` using
+the one-based message counter after the application saves those events.
+
+Call `enqueueAttachment({ messageId, bytes, mimeType, ttlSeconds })` on
+the generation 2 delivery service to upload files up to 2 MiB. The relay
+must expose `nw.media-blobs@1`. The vault anchors the encrypted requests
+before any upload and queues the signed descriptor after every chunk is
+acknowledged. Call `resumeSend({ messageId })` to publish that transaction. After an interruption,
+`retryAttachmentUpload({ messageId })` uses the saved ciphertext, and
+`cancelAttachmentUpload({ messageId })` discards a still-unfinished upload.
+Relay storage expires on its original lease.
+
+An authenticated attachment appears in sync results and the committed inbox
+as `{ counter, kind: "attachment", attachment }` with descriptor metadata.
+Call `fetchAttachment({ counter })` on explicit request while the event is
+still in that inbox. The same relationship relay serves the encrypted media
+through `nw.media-blobs@1`, including during route recovery. The method
+returns `{ attachment, bytes }` after authenticating the chunks and checking
+the whole file's SHA-384 digest. Hand the bytes to the application's export
+flow and clear the buffer when done.
+Applications opening low-level message envelopes for this profile use
+`openTyped(wire)` to distinguish application bytes from an authenticated
+attachment descriptor.
+
+When both v5 delivery leases have expired or one endpoint's sync has
+recorded a retention gap, call `createRecoveryInvitation()` on the eligible
+endpoint. Sync records the gap without advancing the receive cursor.
+Share the returned bytes
+confidentially and call `acceptRecoveryInvitation(wire)` on the peer.
+Both sides call `advanceRouteRecovery()` until its `status` is
+`"recovered"`, with a pause when it returns `"waiting"`. Repeat on the
+same unlocked vault after a restart. Call `replayRecoveredMessages()`
+until it reports `"complete"` before sending new messages. The exchange
+keeps the existing v5 ratchets and replaces the delivery routes on the
+same relay. The invitation expires after five minutes.
+
+If advancement reports `"continuationRequired"`, call
+`exportRecoveryContinuation()` and share the sealed bytes with the peer.
+Call `acceptRecoveryContinuation(wire)` with the peer's sealed bytes.
+Each endpoint needs its original staged grant. Exchange updated proofs until
+both endpoints report `"recovered"` or `"replacementRequired"`. If both
+original replacement leases have expired, the exchange records the authenticated
+route generation and reports `"replacementRequired"` on the endpoint that
+records it offline. Create or accept a fresh invitation before replaying
+queued messages. The exchange waits if only one of the original replacement
+leases has expired. An installed endpoint can use
+`exportRecoveryContinuation({ previousAttempt: true })` to export its most
+recent completed proof for a lagging peer, including after a new invitation
+was reserved.
+
+If advancement reports `"abandonmentRequired"`, call
+`abandonExpiredRecovery()` on the endpoint without a staged grant. Deliver
+the signed bytes confidentially and call `acceptRecoveryAbandonment(wire)`
+on the peer before making a fresh invitation. An endpoint that never
+reserved the old invitation can supply its original expired bytes to
+`abandonExpiredRecovery(invitationWire)`. The author can use
+`exportReservedRecoveryInvitation()` to retrieve the original, and the
+proof signer can use `exportRecoveryAbandonment()` to re-export the proof.
+
+The public browser and Electrobun desktop check the `v5-g2-only` release
+marker before opening vault state. The shell supports fresh Direct v5
+generation 2 pairing, text and attachments, signed delivery
+receipts, and lease maintenance. Generation 1 invitations and snapshots are
+rejected for live use. Saved v4 history and fully cached attachments are
+available in the read-only archive. The app leaves pending v4 invitations
+and deliveries inactive even when the vault came from an older backup.
+Each v5 attempt in this shell generates a fresh ML-DSA-87 authority. Exchange the
+two public authorities over an authenticated channel, send the initiator's
+private enrollment confidentially, and authenticate its digest over a
+separate channel. Keep the clients open through route activation.
+Use **Recover delivery routes** in a v5 chat to exchange a recovery
+invitation, resume the exchange, and replay queued messages. A verified
+retention gap during inbox sync opens the same recovery controls. The
+continuation controls finish the staged exchange if the invitation has
+expired. If both replacement leases have expired, exchange the continuation
+proofs and make a fresh invitation before resuming delivery.
+
+The browser's invitation, continuation, and abandonment fields contain
+padded base64 for the binary artifacts used by the CLI. Decode that text
+when transferring it to a private CLI input file, or encode a CLI output
+file before pasting it into the browser.
+
+`DirectV5MessageSession.start({ result, localEndpoint, pqc })` requires a
+genuine live bootstrap result and its bound local ML-DSA-87 endpoint signer.
+Call `state.seal(plaintext)` to produce a signed envelope or `state.open(wire)`
+to authenticate and decrypt the next peer envelope. Both methods return
+candidate state. Commit it with the exact outgoing bytes or received event
+before publication or delivery. The session rejects replay and reports gaps
+without changing the input state.
+
+## Archived Direct v4 messages
+
+The browser shell reads anchored v4 history and fully cached attachments
+locally through `createBrowserV4ArchiveReader({crypto, pqc, store,
+stateAnchorStoreFactory, assertUsable})`. Supply a synchronous
+`assertUsable` from the current unlock lease. The reader rechecks that
+lease before returning plaintext, uses only signature verification from
+the v4 PQ provider, and exposes no relay operations or state writes.
 
 Ordinary browser storage cannot honestly provide the required monotonic CAS,
 so the browser shell leaves durable messaging unavailable unless its embedding
@@ -480,9 +619,10 @@ client supplies that boundary on macOS:
   desktop host;
 - a user-approved attachment export is the sole deliberate plaintext exception:
   the WebView first requests a native destination-folder chooser, then a one-use,
-  short-lived capability carries at most 3 MiB to Bun; Bun rechecks the
-  authenticated byte count and SHA-256, refuses overwrites and symlinks, writes
-  the requested local file with mode `0600`, and never logs its content;
+  short-lived capability carries the file to Bun. Direct v5 downloads use
+  SHA-384 and support up to 8 MiB. Archived downloads use SHA-256 and support
+  up to 3 MiB. Bun rechecks the authenticated byte count and digest, refuses
+  overwrites and symlinks, and writes the local file with mode `0600`;
 - a fsynced filesystem journal uses hashed scope identifiers, stages the
   ciphertext and transition, and a fail-closed scope lock serializes competing
   host processes without race-prone stale-lock reclamation;

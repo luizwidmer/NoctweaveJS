@@ -1,13 +1,37 @@
 import { createSecurityKeyEntry, openWithSecurityKey, validateSecurityKeyEntries } from "./security-keys.js";
 import { validateHiddenUnlockMethods } from "./unlock-visibility.js";
 import {
-  DurablePairwiseMessagingRuntimeV2,
+  directV5JournalReceipt,
+  directV5JournalReservation,
+  emptyDirectV5BootstrapJournal,
+  preserveDirectV5LegacyIdentifiers,
+  recordDirectV5Bootstrap,
+  reserveDirectV5Bootstrap,
+  validateDirectV5BootstrapJournal
+} from "./direct-v5-bootstrap-journal.js";
+import {
+  directV5ConfirmationAppendDigest,
+  emptyDirectV5MessagingState,
+  encodeDirectV5MessagingState,
+  installDirectV5Routing,
+  packInitialDirectV5Session,
+  parseDirectV5MessagingState,
+  prepareDirectV5Routing,
+  promoteDirectV5MessagingSession,
+  requireDirectV5DeliveryEntry,
+  requireUnusedDirectV5RecoveryHandles,
+  stageDirectV5MessagingSession
+} from "./direct-v5-messaging-state.js";
+import { openBrowserDirectV5Messaging } from "./direct-v5-messaging-delivery.js";
+import { normalizeRelayEndpoint } from "../src/endpoint.js";
+import { exportDirectV5MessageSessionState } from "../src/crypto/direct-v5-message-session.js";
+import { copyDirectV5RelayRouteCompletion } from "../src/crypto/direct-v5-relay-route-exchange.js";
+import {
   DurablePairwiseMessagingV2Error,
   EncryptedNoctweaveStore,
   MemoryNoctweaveStore,
   NoctweaveStateRepository,
   NoctweaveWebClient,
-  addTestingPairwiseRouteV2,
   base64,
   canonicalJsonBytes,
   createLocalOpaqueReceiveRouteV2,
@@ -20,12 +44,9 @@ import {
   durablePairwiseMessagingV2,
   makeOpaqueRouteCreateRequestV2,
   makeOpaqueRouteTeardownRequestV2,
-  promoteProbedPairwiseRouteV2,
   relationshipAcceptsInboundEventsV2,
   relationshipAllowsUserSendingV2,
   relationshipIsMutedV2,
-  renewPairwiseDirectV4PrekeyIfNeeded,
-  revokeDrainedPairwiseRouteV2,
   swiftISODate,
   swiftUUID,
   usablePairwiseRoutesV2,
@@ -37,6 +58,13 @@ import {
   validateOpaqueRouteTeardownRequestV2,
   validateOpaqueSendRouteV2
 } from "../src/index.js";
+import { DurablePairwiseMessagingRuntimeV2 } from "../src/durable-pairwise-messaging-v2.js";
+import {
+  addTestingPairwiseRouteV2,
+  promoteProbedPairwiseRouteV2,
+  revokeDrainedPairwiseRouteV2
+} from "../src/pairwise-opaque-route-v2.js";
+import { renewPairwiseDirectV4PrekeyIfNeeded } from "../src/crypto/direct-v4.js";
 
 const encoder = new TextEncoder();
 const unsafeDisplayControls = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu;
@@ -72,6 +100,8 @@ export const browserApplicationVaultSlotV2 = Object.freeze({
 });
 
 export class HostAnchoredBrowserApplicationVaultV2 {
+  #directV5JournalAbortController = null;
+
   constructor({
     crypto,
     storageCrypto = globalThis.crypto,
@@ -429,6 +459,204 @@ export class HostAnchoredBrowserApplicationVaultV2 {
     });
   }
 
+  /** Durable DirectV5RelayPairing callbacks scoped to the current unlock session. */
+  directV5BootstrapJournalHooks() {
+    const session = this.#directV5JournalSession();
+    const liveReservations = new Map();
+    const publications = new WeakMap();
+    return Object.freeze({
+      assertUsable: session.assertUsable,
+      signal: session.signal,
+      reserve: async (context, role) => {
+        session.assertUsable();
+        const reservation = await directV5JournalReservation(context, role, this.storageCrypto);
+        await this.#updateDirectV5Journal(session, (journal) => {
+          reserveDirectV5Bootstrap(journal, reservation);
+          return { journalChanged: true };
+        });
+        session.assertUsable();
+        liveReservations.set(reservation.invitationDigest, { reservation, token: null });
+      },
+      record: async (result, confirmation, context) => {
+        session.assertUsable();
+        const candidate = directV5JournalReceipt(result, confirmation);
+        const reservation = await directV5JournalReservation(context, candidate.binding.role, this.storageCrypto);
+        await this.#updateDirectV5Journal(session, (journal) => ({
+          journalChanged: recordDirectV5Bootstrap(journal, reservation, candidate)
+        }));
+      },
+      stageSession: async ({ result, confirmation, context, sessionState, confirmationAppend }) => {
+        session.assertUsable();
+        const candidate = directV5JournalReceipt(result, confirmation);
+        const live = liveReservations.get(candidate.binding.invitationDigest);
+        if (!live) throw new Error("Direct v5 session requires a reservation from this vault lease.");
+        const snapshot = packInitialDirectV5Session(exportDirectV5MessageSessionState(sessionState), {
+          ...candidate.receipt,
+          initiatorEndpointKey: result.initiatorEndpointKey,
+          responderEndpointKey: result.responderEndpointKey
+        }, candidate.binding);
+        if ((candidate.binding.role === "initiator") !== (confirmationAppend === null)) {
+          throw new TypeError("Unexpected Direct v5 confirmation append for this role.");
+        }
+        const [reservation, appendDigest] = await Promise.all([
+          directV5JournalReservation(context, candidate.binding.role, this.storageCrypto),
+          confirmationAppend === null ? null : directV5ConfirmationAppendDigest(confirmationAppend, this.storageCrypto)
+        ]);
+        await this.#updateDirectV5Journal(session, (journal, messaging) => ({
+          journalChanged: recordDirectV5Bootstrap(journal, reservation, candidate),
+          messagingChanged: stageDirectV5MessagingSession(messaging, reservation, snapshot, appendDigest)
+        }), { includeMessaging: true });
+        session.assertUsable();
+        if (appendDigest === null) return null;
+        live.token ??= Object.freeze({});
+        publications.set(live.token, { invitationDigest: reservation.invitationDigest, appendDigest });
+        return live.token;
+      },
+      promoteSession: async (publicationToken, acceptedAppend) => {
+        session.assertUsable();
+        const publication = publications.get(publicationToken);
+        if (!publication) throw new Error("Direct v5 confirmation requires a publication token from this vault lease.");
+        const acceptedDigest = await directV5ConfirmationAppendDigest(acceptedAppend, this.storageCrypto);
+        if (acceptedDigest !== publication.appendDigest) {
+          throw new Error("Direct v5 confirmation acknowledgement does not match the staged append.");
+        }
+        await this.#updateDirectV5Journal(session, (_journal, messaging) => ({
+          messagingChanged: promoteDirectV5MessagingSession(messaging, publication.invitationDigest, acceptedDigest)
+        }), { includeMessaging: true });
+      },
+      installRouting: async (completion) => {
+        session.assertUsable();
+        const proof = copyDirectV5RelayRouteCompletion(completion);
+        const routing = await prepareDirectV5Routing(proof, this.crypto);
+        const live = liveReservations.get(routing.binding.invitationDigest);
+        if (!live) throw new Error("Direct v5 routing requires a reservation from this vault lease.");
+        await this.#updateDirectV5Journal(session, (journal, messaging, persona) => {
+          const committed = journal.entries.find(({ reservation }) => reservation.invitationDigest === routing.binding.invitationDigest);
+          if (!committed?.receipt || Object.keys(live.reservation).some((field) =>
+            live.reservation[field] !== committed.reservation[field])) {
+            throw new Error("Direct v5 routing is missing the exact anchored reservation and receipt.");
+          }
+          return { messagingChanged: installDirectV5Routing(messaging, live.reservation, routing, persona) };
+        }, { includeMessaging: true });
+      }
+    });
+  }
+
+  /** Call before removing any legacy pending pairings or archived relationships. */
+  async preserveDirectV5LegacyIdentifiers() {
+    await this.#updateDirectV5Journal(this.#directV5JournalSession(), () => ({}));
+  }
+
+  /** Lists installed Direct v5 relationships from the current unlocked vault. */
+  async listDirectV5Relationships() {
+    return this.#updateDirectV5Journal(this.#directV5JournalSession(), (_journal, messaging) => ({
+      result: Object.freeze(messaging.sessions
+        .filter(({ status, routes }) => status === "active" && routes !== undefined)
+        .map(({ snapshot, routes }) => Object.freeze({
+          relationshipId: snapshot.relationshipId,
+          conversationId: snapshot.conversationId,
+          relayEndpoint: Object.freeze(normalizeRelayEndpoint(routes.localReceiveRoute.relay)),
+          receiveExpiresAt: routes.localReceiveRoute.route.lease.expiresAt,
+          sendExpiresAt: routes.peerSendRoute.expiresAt
+        })))
+    }), { includeMessaging: true, readOnly: true });
+  }
+
+  /** Opens one routed Direct v5 session within this unlocked vault lease. */
+  async openDirectV5Messaging({ relationshipId, relay, pqc, allowInsecureLoopback = false }) {
+    const session = this.#directV5JournalSession();
+    return openBrowserDirectV5Messaging({
+      relay, pqc, allowInsecureLoopback, crypto: this.crypto, storageCrypto: this.storageCrypto, lease: session,
+      read: (action) => this.#updateDirectV5Journal(session, async (_journal, messaging) => ({
+        result: await action(requireDirectV5DeliveryEntry(messaging, relationshipId))
+      }), { includeMessaging: true, readOnly: true }),
+      update: (action) => this.#updateDirectV5Journal(session, async (_journal, messaging, persona) => {
+        const { changed, result } = await action(
+          requireDirectV5DeliveryEntry(messaging, relationshipId),
+          (routeIDs) => requireUnusedDirectV5RecoveryHandles(messaging, persona, routeIDs)
+        );
+        return { messagingChanged: changed, result };
+      }, { includeMessaging: true })
+    });
+  }
+
+  #directV5JournalSession() {
+    const generation = this.operationGeneration;
+    const store = this.innerStore;
+    const scope = this.innerVaultScopeID;
+    if (store === null) {
+      throw new BrowserMessagingAvailabilityError("vaultLocked", "Unlock the application vault for Direct v5.");
+    }
+    this.#directV5JournalAbortController ??= new AbortController();
+    const { signal } = this.#directV5JournalAbortController;
+    const assertUsable = () => {
+      if (this.innerStore !== store || this.operationGeneration !== generation || signal.aborted) {
+        throw new BrowserMessagingAvailabilityError("vaultLocked", "Unlock the current application vault for Direct v5.");
+      }
+      if (this.currentRecord?.status !== "active" || this.currentRecord.vaultScopeID !== scope) {
+        throw new BrowserMessagingAvailabilityError("vaultScopeRollback", "The application vault scope changed or entered burn.");
+      }
+    };
+    assertUsable();
+    return { store, scope, assertUsable, signal };
+  }
+
+  #revokeDirectV5JournalHooks() {
+    this.#directV5JournalAbortController?.abort();
+    this.#directV5JournalAbortController = null;
+  }
+
+  async #updateDirectV5Journal(session, mutate, { includeMessaging = false, readOnly = false } = {}) {
+    return this.serialized(async () => {
+      session.assertUsable();
+      const current = await this.loadSlot();
+      session.assertUsable();
+      const expectedAnchor = this.currentAnchor;
+      const personaKey = applicationVaultPersonaStateKey(session.scope);
+      const journalKey = `browser-direct-v5-bootstrap-journal-v1:${session.scope}`;
+      const messagingKey = `browser-direct-v5-messaging-state-v1:${session.scope}`;
+      const backend = new MemoryNoctweaveStore([[personaKey, current.encryptedRecord]]);
+      if (current.directV5BootstrapJournal !== undefined) {
+        await backend.set(journalKey, current.directV5BootstrapJournal);
+      }
+      if (includeMessaging && current.directV5MessagingState !== undefined) {
+        await backend.set(messagingKey, current.directV5MessagingState);
+      }
+      const encrypted = new EncryptedNoctweaveStore(backend, {
+        crypto: this.storageCrypto,
+        key: await session.store.encryptionKey()
+      });
+      const [persona, storedJournal] = await Promise.all([encrypted.get(personaKey), encrypted.get(journalKey)]);
+      session.assertUsable();
+      const journal = current.directV5BootstrapJournal === undefined
+        ? emptyDirectV5BootstrapJournal() : validateDirectV5BootstrapJournal(storedJournal);
+      const legacyChanged = preserveDirectV5LegacyIdentifiers(journal, persona) && !readOnly;
+      let messaging = null;
+      if (includeMessaging) {
+        messaging = current.directV5MessagingState === undefined
+          ? emptyDirectV5MessagingState()
+          : parseDirectV5MessagingState(await encrypted.get(messagingKey), journal);
+      }
+      session.assertUsable();
+      const { journalChanged, messagingChanged, result } = await mutate(journal, messaging, persona);
+      session.assertUsable();
+      if (!journalChanged && !legacyChanged && !messagingChanged) return result;
+      const next = { ...current, updatedAt: monotonicTimestamp(current.updatedAt) };
+      if (journalChanged || legacyChanged) {
+        await encrypted.set(journalKey, validateDirectV5BootstrapJournal(journal));
+        next.directV5BootstrapJournal = await backend.get(journalKey);
+      }
+      if (messagingChanged) {
+        await encrypted.set(messagingKey, encodeDirectV5MessagingState(messaging, journal));
+        next.directV5MessagingState = await backend.get(messagingKey);
+      }
+      session.assertUsable();
+      await this.commitSlot(validateApplicationVaultSlotRecord(next), { expectedAnchor, assertCanPersist: session.assertUsable });
+      session.assertUsable();
+      return result;
+    });
+  }
+
   async beginBurn() {
     return this.serialized(async () => {
       const current = await this.loadSlot();
@@ -441,6 +669,7 @@ export class HostAnchoredBrowserApplicationVaultV2 {
       if (current.status === "burning") {
         return Object.freeze({ burning: true, vaultScopeID: current.vaultScopeID });
       }
+      this.#revokeDirectV5JournalHooks();
       const next = validateApplicationVaultSlotRecord({
         ...current,
         status: "burning",
@@ -493,8 +722,11 @@ export class HostAnchoredBrowserApplicationVaultV2 {
           "Application vault erasure must advance through its authenticated burning generation."
         );
       }
+      const erased = { ...current };
+      delete erased.directV5BootstrapJournal;
+      delete erased.directV5MessagingState;
       const next = validateApplicationVaultSlotRecord({
-        ...current,
+        ...erased,
         status: "burned",
         ...(current.securityKeys === undefined ? {} : { securityKeys: [] }),
         ...(current.requireSecurityKeyPresence === undefined ? {} : { requireSecurityKeyPresence: false }),
@@ -513,6 +745,7 @@ export class HostAnchoredBrowserApplicationVaultV2 {
   lock() {
     this.stopKeyPresenceMonitor();
     this.operationGeneration += 1;
+    this.#revokeDirectV5JournalHooks();
     this.innerBackend = null;
     this.innerStore = null;
     this.innerRepository = null;
@@ -535,6 +768,7 @@ export class HostAnchoredBrowserApplicationVaultV2 {
       );
     }
     if (loaded.anchor === null) {
+      this.#revokeDirectV5JournalHooks();
       this.currentAnchor = null;
       this.currentRecord = null;
       return null;
@@ -550,13 +784,15 @@ export class HostAnchoredBrowserApplicationVaultV2 {
     }
     this.currentAnchor = anchor;
     this.currentRecord = record;
+    if (record.status !== "active" || record.vaultScopeID !== this.innerVaultScopeID) {
+      this.#revokeDirectV5JournalHooks();
+    }
     return structuredClone(record);
   }
 
-  async commitSlot(record) {
+  async commitSlot(record, { expectedAnchor = this.currentAnchor, assertCanPersist } = {}) {
     const anchorStore = await this.anchorStore();
     const backend = anchorStore.encryptedStateStoreBackend;
-    const expectedAnchor = this.currentAnchor;
     const nextGeneration = (expectedAnchor?.generation ?? 0) + 1;
     const nextStateDigest = base64(await this.crypto.sha256(canonicalJsonBytes(record)));
     const committed = await anchorStore.commit({
@@ -565,10 +801,10 @@ export class HostAnchoredBrowserApplicationVaultV2 {
       expectedAnchor: expectedAnchor === null ? null : structuredClone(expectedAnchor),
       nextGeneration,
       nextStateDigest,
-      persistEncryptedState: () => backend.set(
-        APPLICATION_VAULT_SLOT_STATE_KEY,
-        structuredClone(record)
-      )
+      persistEncryptedState: () => {
+        assertCanPersist?.();
+        return backend.set(APPLICATION_VAULT_SLOT_STATE_KEY, structuredClone(record));
+      }
     });
     const anchor = validateApplicationVaultAnchor(committed);
     if (anchor.generation !== nextGeneration || anchor.stateDigest !== nextStateDigest) {
@@ -621,6 +857,7 @@ export class HostAnchoredBrowserApplicationVaultV2 {
   }
 
   adoptInnerSession(session) {
+    this.#revokeDirectV5JournalHooks();
     this.innerBackend = session.backend;
     this.innerStore = session.store;
     this.innerRepository = session.repository;
@@ -678,6 +915,91 @@ export async function executeAnchoredBrowserLocalBurnV2({
     burned: true,
     relayCleanupComplete: failures.length === 0,
     failures: Object.freeze(failures)
+  });
+}
+
+/** Erases local archives and the application vault without opening delivery. */
+export async function eraseBrowserApplicationArchives({ vault, crypto, store, stateAnchorStoreFactory, relationships }) {
+  await vault.beginBurn();
+  const storageKey = (...args) => browserMessagingStorageKey(crypto, ...args);
+  for (const relationship of relationships) {
+    const relationshipID = requireRelationshipID(relationship);
+    const storage = await resolveBrowserRelationshipStorage({ store, stateAnchorStoreFactory }, relationshipID, storageKey);
+    const { stateAnchorStore, anchorKey, stateKey } = storage;
+    const scope = { anchorKey, relationshipID };
+    const erasure = await stateAnchorStore.erasureStatus?.(scope);
+    if (erasure?.erased === true) continue;
+    const { anchor } = await stateAnchorStore.load({ ...scope, loadEncryptedState: async () => null });
+    const result = await stateAnchorStore.destroy({
+      ...scope, expectedAnchor: anchor, destroyEncryptedState: () => storage.store.delete(stateKey)
+    });
+    if (result?.destroyed !== true) throw new Error("The host could not confirm archive erasure.");
+  }
+  await vault.finishBurn();
+}
+
+/** Creates a local archive reader with a synchronous assertion for the current unlock lease. */
+export function createBrowserV4ArchiveReader({ crypto, pqc, store, stateAnchorStoreFactory = null, assertUsable }) {
+  if (typeof pqc?.verify !== "function" || !(store instanceof EncryptedNoctweaveStore) ||
+      typeof assertUsable !== "function" ||
+      (stateAnchorStoreFactory !== null && typeof stateAnchorStoreFactory !== "function")) {
+    throw new TypeError("The v4 archive requires verification, encrypted storage, and an unlock lease.");
+  }
+  const verification = Object.freeze({ verify: pqc.verify.bind(pqc) });
+  const deny = () => { throw new BrowserMessagingAvailabilityError("archiveReadOnly", "The v4 archive permits local reads only."); };
+  const archiveCrypto = Object.freeze({
+    sha256: crypto.sha256.bind(crypto),
+    hkdfSha256: crypto.hkdfSha256.bind(crypto),
+    aesGcmDecrypt: crypto.aesGcmDecrypt.bind(crypto),
+    // The shared attachment interface checks both encryption and decryption methods.
+    randomBytes: deny,
+    aesGcmEncrypt: deny
+  });
+  const storageKey = (...args) => browserMessagingStorageKey(archiveCrypto, ...args);
+
+  async function open(relationship) {
+    assertUsable();
+    const archived = structuredClone(relationship);
+    const relationshipID = requireRelationshipID(archived);
+    const storage = await resolveBrowserRelationshipStorage({ store, stateAnchorStoreFactory }, relationshipID, storageKey);
+    assertUsable();
+    return new DurablePairwiseMessagingRuntimeV2({
+      ...storage,
+      crypto: archiveCrypto,
+      pqc: verification,
+      relationship: archived,
+      stateAnchorStore: {
+        load: async (request) => {
+          assertUsable();
+          const state = await storage.stateAnchorStore.load(request);
+          assertUsable();
+          return state;
+        },
+        commit: deny,
+        destroy: deny
+      },
+      relayClientFactory: deny
+    });
+  }
+
+  return Object.freeze({
+    async readArchive(relationship) {
+      const runtime = await open(relationship);
+      const { sent, received } = await runtime.readArchive();
+      assertUsable();
+      return Object.freeze({ timeline: browserMessageTimelineV2({ outbound: sent, received }) });
+    },
+    async readArchivedAttachment(relationship, eventID) {
+      const runtime = await open(relationship);
+      const attachment = await runtime.readArchivedAttachment(eventID);
+      try {
+        assertUsable();
+        return attachment;
+      } catch (error) {
+        attachment.bytes.fill(0);
+        throw error;
+      }
+    }
   });
 }
 
@@ -1708,50 +2030,12 @@ export class NoctweaveBrowserMessagingServiceV2 {
     const relationshipID = requireRelationshipID(relationship);
     if (!this.runtimePromises.has(relationshipID)) {
       this.runtimePromises.set(relationshipID, (async () => {
-        if (this.stateAnchorStoreFactory === null) {
-          throw new BrowserMessagingAvailabilityError(
-            "rollbackAnchorUnavailable",
-            browserRollbackAnchorRequirement
-          );
-        }
-        const stateKey = await this.storageKey("messages", relationshipID);
-        const anchorKey = await this.storageKey("monotonic-anchor", relationshipID);
-        const stateAnchorStore = await this.stateAnchorStoreFactory({
-          relationshipID,
-          anchorKey,
-          stateKey
-        });
-        if (!stateAnchorStore || typeof stateAnchorStore.load !== "function" ||
-            typeof stateAnchorStore.commit !== "function" ||
-            typeof stateAnchorStore.destroy !== "function") {
-          throw new BrowserMessagingAvailabilityError(
-            "rollbackAnchorUnavailable",
-            browserRollbackAnchorRequirement
-          );
-        }
-        let runtimeStore = this.store;
-        if (stateAnchorStore.encryptedStateStoreBackend !== undefined) {
-          const backend = stateAnchorStore.encryptedStateStoreBackend;
-          if (!backend || ["get", "set", "delete"].some((method) =>
-            typeof backend[method] !== "function")) {
-            throw new BrowserMessagingAvailabilityError(
-              "rollbackAnchorUnavailable",
-              "The host atomic relationship-state backend is malformed."
-            );
-          }
-          runtimeStore = new EncryptedNoctweaveStore(backend, {
-            crypto: this.store.crypto,
-            key: await this.store.encryptionKey()
-          });
-        }
+        const storage = await resolveBrowserRelationshipStorage(this, relationshipID, this.storageKey.bind(this));
         const runtime = this.runtimeFactory({
+          ...storage,
           crypto: this.crypto,
           pqc: this.pqc,
           relationship,
-          store: runtimeStore,
-          stateKey,
-          stateAnchorStore,
-          anchorKey,
           relayClientFactory: this.relayClientFactory
         });
         for (const method of [
@@ -1794,9 +2078,7 @@ export class NoctweaveBrowserMessagingServiceV2 {
   }
 
   async storageKey(purpose, ...scope) {
-    const material = encoder.encode(`Noctweave/browser/${purpose}/v2\u0000${scope.join("\u0000")}`);
-    const digest = await this.crypto.sha256(material);
-    return `${purpose}-v2:${base64(digest)}`;
+    return browserMessagingStorageKey(this.crypto, purpose, ...scope);
   }
 
   async reconcileRelationship(runtime, relationship, persistAppliedRelationship) {
@@ -1857,6 +2139,34 @@ export class NoctweaveBrowserMessagingServiceV2 {
     const hex = [...bytes].map((value) => value.toString(16).padStart(2, "0")).join("").toUpperCase();
     return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
   }
+}
+
+async function resolveBrowserRelationshipStorage({ store, stateAnchorStoreFactory }, relationshipID, storageKey) {
+  if (stateAnchorStoreFactory === null) {
+    throw new BrowserMessagingAvailabilityError("rollbackAnchorUnavailable", browserRollbackAnchorRequirement);
+  }
+  const stateKey = await storageKey("messages", relationshipID);
+  const anchorKey = await storageKey("monotonic-anchor", relationshipID);
+  const stateAnchorStore = await stateAnchorStoreFactory({ relationshipID, anchorKey, stateKey });
+  if (!stateAnchorStore || typeof stateAnchorStore.load !== "function" ||
+      typeof stateAnchorStore.commit !== "function" || typeof stateAnchorStore.destroy !== "function") {
+    throw new BrowserMessagingAvailabilityError("rollbackAnchorUnavailable", browserRollbackAnchorRequirement);
+  }
+  const backend = stateAnchorStore.encryptedStateStoreBackend;
+  let runtimeStore = store;
+  if (backend !== undefined) {
+    if (!backend || ["get", "set", "delete"].some((method) => typeof backend[method] !== "function")) {
+      throw new BrowserMessagingAvailabilityError("rollbackAnchorUnavailable", "The host atomic relationship-state backend is malformed.");
+    }
+    runtimeStore = new EncryptedNoctweaveStore(backend, { crypto: store.crypto, key: await store.encryptionKey() });
+  }
+  return { store: runtimeStore, stateKey, stateAnchorStore, anchorKey };
+}
+
+async function browserMessagingStorageKey(crypto, purpose, ...scope) {
+  const material = encoder.encode(`Noctweave/browser/${purpose}/v2\u0000${scope.join("\u0000")}`);
+  const digest = await crypto.sha256(material);
+  return `${purpose}-v2:${base64(digest)}`;
 }
 
 export class BrowserMessagingAvailabilityError extends Error {
@@ -2301,11 +2611,22 @@ function validateApplicationVaultSlotRecord(value) {
     "encryptedRecord",
     "createdAt",
     "updatedAt",
+    ...(Object.hasOwn(value ?? {}, "directV5BootstrapJournal") ? ["directV5BootstrapJournal"] : []),
+    ...(Object.hasOwn(value ?? {}, "directV5MessagingState") ? ["directV5MessagingState"] : []),
     ...(Object.hasOwn(value ?? {}, "securityKeys") ? ["securityKeys"] : []),
     ...(Object.hasOwn(value ?? {}, "requireSecurityKeyPresence") ? ["requireSecurityKeyPresence"] : []),
     ...(Object.hasOwn(value ?? {}, "hiddenUnlockMethods") ? ["hiddenUnlockMethods"] : [])
   ], "Application vault slot record");
   if (Object.hasOwn(value, "securityKeys")) validateSecurityKeyEntries(value.securityKeys);
+  if (Object.hasOwn(value, "directV5BootstrapJournal")) {
+    validateDirectV5VaultSidecar(value.directV5BootstrapJournal, value.status, 2 * 1_024 * 1_024);
+  }
+  if (Object.hasOwn(value, "directV5MessagingState")) {
+    if (!Object.hasOwn(value, "directV5BootstrapJournal")) {
+      throw new BrowserMessagingAvailabilityError("vaultRollbackDetected", "Direct v5 messaging state requires the anchored bootstrap journal.");
+    }
+    validateDirectV5VaultSidecar(value.directV5MessagingState, value.status, 6 * 1_024 * 1_024);
+  }
   if (Object.hasOwn(value, "hiddenUnlockMethods")) {
     const hidden = validateHiddenUnlockMethods(value.hiddenUnlockMethods);
     if (hidden.includes("securityKey") && !value.securityKeys?.length
@@ -2354,6 +2675,16 @@ function validateApplicationVaultSlotRecord(value) {
     );
   }
   return value;
+}
+
+function validateDirectV5VaultSidecar(record, status, maximumCiphertextCharacters) {
+  exactKeys(record, ["__noctweaveEncrypted", "version", "algorithm", "nonce", "ciphertext"],
+    "Encrypted Direct v5 vault sidecar");
+  if (status === "burned" || record.__noctweaveEncrypted !== 1 || record.version !== 1 ||
+      record.algorithm !== "AES-256-GCM" || typeof record.nonce !== "string" ||
+      typeof record.ciphertext !== "string" || record.ciphertext.length > maximumCiphertextCharacters) {
+    throw new BrowserMessagingAvailabilityError("vaultRollbackDetected", "The encrypted Direct v5 vault sidecar is invalid.");
+  }
 }
 
 function monotonicTimestamp(previous) {

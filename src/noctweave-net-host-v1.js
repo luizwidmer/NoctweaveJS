@@ -1,3 +1,4 @@
+import { NoctweaveOQSWasmAdapter } from "./crypto/oqs-wasm-adapter.js";
 import { base64 } from "./crypto/swift-canonical.js";
 import { bytes } from "./crypto/webcrypto.js";
 import {
@@ -13,7 +14,9 @@ import {
 const textEncoder = new TextEncoder();
 const objectIDPattern = /^[0-9a-f]{64}$/u;
 const releaseDigestDomain = textEncoder.encode("org.noctweave.net/host-release/v1");
-const receiptSignatureDomain = textEncoder.encode("org.noctweave.net/hosting-receipt/v1");
+const receiptPublicKeyBytes = 2_592;
+const receiptSignatureBytes = 4_627;
+const receiptSignatureDomain = textEncoder.encode("org.noctweave.net/hosting-receipt/v2");
 
 export const noctweaveNetHostV1Limits = Object.freeze({
   maximumObjectBytes: 1_024 * 1_024,
@@ -129,10 +132,11 @@ export function validateNoctweaveNetHostReleaseBody(value) {
   return value;
 }
 
-export function validateNoctweaveNetHostingReceiptV1(value, expectedObjectID = undefined) {
+export function validateNoctweaveNetHostingReceiptV2(value, expectedObjectID = undefined) {
   requireExactRecord(
     value,
     [
+      "version",
       "objectID",
       "byteCount",
       "storedAt",
@@ -160,17 +164,17 @@ export function validateNoctweaveNetHostingReceiptV1(value, expectedObjectID = u
       expiresAt - storedAt > noctweaveNetHostV1Limits.maximumRetentionSeconds) {
     throw new TypeError("Noctweave Net hosting receipt retention is invalid.");
   }
-  requireBase64(value.signingPublicKey, 32, "Noctweave Net hosting receipt public key");
-  if (value.signatureAlgorithm !== "Ed25519") {
-    throw new TypeError("Noctweave Net hosting receipt signature algorithm is invalid.");
+  if (value.version !== 2 || value.signatureAlgorithm !== "ML-DSA-87") {
+    throw new TypeError("Noctweave Net hosting receipt must use V2 ML-DSA-87.");
   }
-  requireBase64(value.signature, 64, "Noctweave Net hosting receipt signature");
+  requireBase64(value.signingPublicKey, receiptPublicKeyBytes, "Noctweave Net hosting receipt public key");
+  requireBase64(value.signature, receiptSignatureBytes, "Noctweave Net hosting receipt signature");
   return value;
 }
 
-export function validateNoctweaveNetHostFetchV1(value, expectedObjectID) {
+export function validateNoctweaveNetHostFetchV2(value, expectedObjectID) {
   requireExactRecord(value, ["receipt", "payload"], [], "Noctweave Net host object");
-  const receipt = validateNoctweaveNetHostingReceiptV1(value.receipt, expectedObjectID);
+  const receipt = validateNoctweaveNetHostingReceiptV2(value.receipt, expectedObjectID);
   const payload = requireBase64(value.payload, undefined, "Noctweave Net hosted payload");
   if (payload.byteLength !== receipt.byteCount ||
       payload.byteLength === 0 ||
@@ -213,42 +217,34 @@ export function validateNoctweaveNetHostReleaseReceiptV1(value, expectedObjectID
   return value;
 }
 
-export async function verifyNoctweaveNetHostingReceiptV1(
-  receipt,
-  { subtle = globalThis.crypto?.subtle } = {}
-) {
-  validateNoctweaveNetHostingReceiptV1(receipt);
-  if (!subtle) {
-    throw new Error("WebCrypto is required to verify a Noctweave Net hosting receipt.");
-  }
-  const publicKey = await subtle.importKey(
-    "raw",
-    requireBase64(receipt.signingPublicKey, 32, "Noctweave Net hosting receipt public key"),
-    { name: "Ed25519" },
-    false,
-    ["verify"]
+let receiptVerifier;
+function loadHostingReceiptVerifier() {
+  receiptVerifier ??= import("../wasm/dist/noctweave_oqs.js").then(({ default: factory }) =>
+    NoctweaveOQSWasmAdapter.fromFactoryForProfile(factory, "ML-KEM-1024/ML-DSA-87")
   );
-  return subtle.verify(
-    { name: "Ed25519" },
-    publicKey,
-    requireBase64(receipt.signature, 64, "Noctweave Net hosting receipt signature"),
-    hostingReceiptSigningPayload(receipt)
-  );
+  return receiptVerifier;
 }
 
-export async function verifyNoctweaveNetHostFetchV1(
+export async function verifyNoctweaveNetHostingReceiptV2(receipt) {
+  validateNoctweaveNetHostingReceiptV2(receipt);
+  const publicKey = requireBase64(receipt.signingPublicKey, receiptPublicKeyBytes, "Noctweave Net hosting receipt public key");
+  const signature = requireBase64(receipt.signature, receiptSignatureBytes, "Noctweave Net hosting receipt signature");
+  const verifier = await loadHostingReceiptVerifier();
+  return verifier.verify(hostingReceiptSigningPayload(receipt, publicKey), signature, publicKey);
+}
+
+export async function verifyNoctweaveNetHostFetchV2(
   crypto,
   value,
-  expectedObjectID,
-  options = {}
+  expectedObjectID
 ) {
-  validateNoctweaveNetHostFetchV1(value, expectedObjectID);
+  validateNoctweaveNetHostFetchV2(value, expectedObjectID);
   const payload = requireBase64(value.payload, undefined, "Noctweave Net hosted payload");
   const computedObjectID = await noctweaveNetHostObjectID(crypto, payload);
   if (computedObjectID !== expectedObjectID) {
     throw new Error("Noctweave Net hosted payload failed its content-address check.");
   }
-  if (!await verifyNoctweaveNetHostingReceiptV1(value.receipt, options)) {
+  if (!await verifyNoctweaveNetHostingReceiptV2(value.receipt)) {
     throw new Error("Noctweave Net hosting receipt signature is invalid.");
   }
   return Object.freeze({
@@ -257,7 +253,7 @@ export async function verifyNoctweaveNetHostFetchV1(
   });
 }
 
-function hostingReceiptSigningPayload(receipt) {
+function hostingReceiptSigningPayload(receipt, publicKey) {
   const storedAt = timestampSeconds(receipt.storedAt, "Noctweave Net hosted-at timestamp");
   const expiresAt = timestampSeconds(receipt.expiresAt, "Noctweave Net expiry timestamp");
   return concatBytes(
@@ -266,7 +262,8 @@ function hostingReceiptSigningPayload(receipt) {
     textEncoder.encode(receipt.objectID),
     uint64Bytes(receipt.byteCount),
     uint64Bytes(storedAt),
-    uint64Bytes(expiresAt)
+    uint64Bytes(expiresAt),
+    publicKey
   );
 }
 

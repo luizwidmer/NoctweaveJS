@@ -82,6 +82,7 @@ export function verifyReleaseArchive(options: {
   wrapperMetadata: string;
   versionEntry: string;
   buildEntry: string;
+  clientEntry: string;
   requiredEntries: string[];
   expected: {
     version: string; identifier: string; platform: string; arch: string;
@@ -120,6 +121,12 @@ export function verifyReleaseArchive(options: {
   if (fingerprint(wrapperPayload) === undefined
       || !readFileSync(wrapperPayload).equals(new Uint8Array(readFileSync(options.archive)))) {
     throw new Error("Installer wrapper does not contain the verified app archive.");
+  }
+  const html = readEntry(options.clientEntry).toString("utf8");
+  const rootElement = html.match(/^<!doctype html>\s*(<html\b[^>]*>)/iu)?.[1] ?? "";
+  if (!/\sdata-direct-release="v5-g2-only"(?=[\s>])/u.test(rootElement) ||
+      (rootElement.match(/\sdata-direct-release(?=[\s=>])/giu) ?? []).length !== 1) {
+    throw new Error("The packaged client does not declare the Direct v5 release floor.");
   }
   for (const entry of options.requiredEntries) readEntry(entry);
 }

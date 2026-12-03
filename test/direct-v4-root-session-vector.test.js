@@ -5,12 +5,70 @@ import { webcrypto } from "node:crypto";
 
 import { deriveDirectV4RootSessionMaterial } from "../src/crypto/noctweave-native-message.js";
 import { WebCryptoPrimitives } from "../src/crypto/webcrypto.js";
-import * as publicAPI from "../src/index.js";
+import * as publicAPI from "@noctweave/js-client";
 
 const fixtureURL = new URL(
   "./fixtures/protocol/direct_v4_root_session_v1.json",
   import.meta.url
 );
+
+test("the package retires live Direct v4 while retaining archive and Direct v5 APIs", () => {
+  for (const operation of [
+    "NoctweaveBrowserPairingService",
+    "PairingLobbyHostSessionV1",
+    "PairingLobbyRequesterSessionV1",
+    "encodeNoctweavePairingLinkV1",
+    "createContactPairingInvitationV2",
+    "encodeContactPairingInvitationV2",
+    "prepareContactPairingParticipantV2",
+    "prepareContactPairingOffererV2",
+    "prepareContactPairingResponderV2",
+    "resumeContactPairingV2",
+    "processContactPairingTransportFrameV2",
+    "acknowledgeContactPairingOutboundV2",
+    "finalizeContactPairingV2",
+    "cancelContactPairingV2",
+    "createContactIntroductionV2",
+    "createPairwiseRouteSetV2",
+    "addTestingPairwiseRouteV2",
+    "markPairwiseRouteTestedV2",
+    "promotePairwiseRouteV2",
+    "promoteProbedPairwiseRouteV2",
+    "revokeDrainedPairwiseRouteV2",
+    "abandonTestingPairwiseRouteV2",
+    "createAuthenticatedRelationshipControlV2",
+    "createRelationshipEndpointPrekeyUpdateV2",
+    "DurablePairwiseMessagingRuntimeV2",
+    "createNativeOutboundSession",
+    "createNativeInboundSession",
+    "encryptNativeApplicationEnvelope",
+    "encryptNativeApplicationEnvelopeWithMessageKey",
+    "encryptNativeRelationshipControlEnvelope",
+    "encryptNativeTextEnvelope",
+    "preparePairwiseDirectV4Identity",
+    "renewPairwiseDirectV4PrekeyIfNeeded"
+  ]) {
+    assert.equal(Object.hasOwn(publicAPI, operation), false, operation);
+  }
+  for (const operation of [
+    "DirectV5Bootstrap",
+    "DirectV5MessageSession",
+    "DirectV5RelayPairing",
+    "NoctweaveOQSWasmAdapter",
+    "NoctweaveRelayClient",
+    "createLocalOpaqueReceiveRouteV2",
+    "createOpaqueSendRouteV2",
+    "decodeContactPairingInvitationV2",
+    "decodeNoctweavePairingLinkV1",
+    "decodeProtocolEnvelopeV1",
+    "decryptNativeProtocolEnvelopeWithMessageKey",
+    "validateDurablePairwiseMessagingStateV2",
+    "verifyNativeEnvelope"
+  ]) {
+    assert.equal(typeof publicAPI[operation], "function", operation);
+  }
+  assert.equal(publicAPI.directV5BootstrapGeneration, 2);
+});
 
 test("direct-v4 root and session derivation matches the shared Swift/JavaScript vector", async () => {
   const fixture = JSON.parse(await readFile(fixtureURL, "utf8"));

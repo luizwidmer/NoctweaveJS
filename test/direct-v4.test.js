@@ -6,25 +6,29 @@ import {
   NoctweaveOQSWasmAdapter,
   WebCryptoPrimitives,
   base64,
-  createContactPairingInvitationV2,
   createContentTypeCapabilityV2,
   createContentTypeId,
   createEncodedContent,
-  createNativeInboundSession,
-  createNativeOutboundSession,
   createProtocolCapabilityManifest,
   decryptNativeApplicationEnvelope,
   decryptNativeEnvelope,
   derivePairwiseDirectV4Binding,
   defaultContentTypeCapabilities,
-  encryptNativeApplicationEnvelope,
-  encryptNativeTextEnvelope,
   findPairwiseRelationshipForEnvelope,
   pairwiseConversationKey,
-  prepareContactPairingParticipantV2,
-  relationshipEndpointAuthorizationDigestV4,
-  renewPairwiseDirectV4PrekeyIfNeeded,
+  relationshipEndpointAuthorizationDigestV4
 } from "../src/index.js";
+import {
+  createContactPairingInvitationV2,
+  prepareContactPairingParticipantV2
+} from "../src/contact-pairing-v2.js";
+import {
+  createNativeInboundSession,
+  createNativeOutboundSession,
+  encryptNativeApplicationEnvelope,
+  encryptNativeTextEnvelope
+} from "../src/crypto/noctweave-native-message.js";
+import { renewPairwiseDirectV4PrekeyIfNeeded } from "../src/crypto/direct-v4.js";
 import { createReadReceiptEncodedContent } from "../src/architecture-v2.js";
 import { runContactPairingConformanceV2 } from "../test-support/contact-pairing-conformance.js";
 

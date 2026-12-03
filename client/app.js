@@ -3,24 +3,27 @@ import { unlockFailureMessage } from "./unlock-visibility.js";
 import oqsFactory from "../wasm/dist/noctweave_oqs.js";
 import {
   EncryptedNoctweaveStore,
-  NoctweaveBrowserPairingService,
   NoctweaveCryptoSuite,
   NoctweaveOQSWasmAdapter,
   NoctweaveRelayClient,
-  PairingLobbyHostSessionV1,
-  PairingLobbyRequesterSessionV1,
   WebCryptoPrimitives,
   createRendezvousRelayAdapterV2,
   decodeContactPairingInvitationV2,
   decodeNoctweavePairingLinkV1,
-  encodeContactPairingInvitationV2,
-  encodeNoctweavePairingLinkV1,
   parseBrowserRelayEndpoint,
   relayEndpointURL,
   swiftISODate,
   validateBrowserPersonaState,
   verifyPairingLobbyListingV1
 } from "../src/index.js";
+import { NoctweaveBrowserPairingService } from "../src/browser-pairing-service.js";
+import {
+  PairingLobbyHostSessionV1,
+  PairingLobbyRequesterSessionV1
+} from "../src/pairing-lobby-v1.js";
+import { encodeContactPairingInvitationV2 } from "../src/contact-pairing-v2.js";
+import { encodeNoctweavePairingLinkV1 } from "../src/pairing-link-v1.js";
+import { createBrowserPersonaState, verifyBrowserRelay } from "../src/browser-pairing-service.js";
 import {
   browserSecurityStorageCapabilityV2,
   browserSecurityStorageProfileV2,
@@ -32,17 +35,28 @@ import {
   browserMessagingAttachmentMaximumBytes,
   browserMessagingAttachmentStatus,
   browserRollbackAnchorRequirement,
+  createBrowserV4ArchiveReader,
+  eraseBrowserApplicationArchives,
   executeAnchoredBrowserLocalBurnV2
 } from "./messaging-service.js";
+import { mountDirectV5Browser } from "./direct-v5-browser.js";
 import { initializeAppearanceControl } from "./theme.js";
 
 initializeAppearanceControl();
+
+// Validate the installed release marker once. Legacy application delivery
+// stays disabled even if a stale document supplies an older marker.
+const directRelease = document.documentElement.dataset.directRelease;
+const legacyDirectEnabled = false;
+const v5DirectEnabled = directRelease === "v5-g2-only";
 
 const state = {
   pqc: null,
   crypto: null,
   pairing: null,
   messaging: null,
+  v4Archive: null,
+  v5Controller: null,
   vault: null,
   vaultStatus: "unavailable",
   encryptedStore: null,
@@ -149,7 +163,7 @@ const clientViews = [...document.querySelectorAll("[data-client-view]")];
 const clientViewNavigation = [...document.querySelectorAll("[data-client-view-target]")];
 const clientViewCopy = {
   chats: ["Chats", "Private conversations and groups"],
-  people: ["People", "Add contacts with relay pairing or a one-use invitation"],
+  people: ["People", "Pair a new Direct v5 relationship"],
   you: ["You", "Persona, relays, and app settings"],
   relays: ["Relays", "Verify and choose this persona's transport"],
   identity: ["Identity Management", "Local labels and relationship-scoped authority"],
@@ -157,6 +171,7 @@ const clientViewCopy = {
 };
 
 elements.unlock.addEventListener("click", () => run(hasVault() ? unlockVault : createVault));
+elements.unlock.disabled = true;
 $("#unlockWithKey").addEventListener("click", () => void performSecurityKeyAction("unlock"));
 $("#registerSecurityKey").addEventListener("click", () => void performSecurityKeyAction("register"));
 $("#saveKeyPresence").addEventListener("click", () => void performSecurityKeyAction("presence"));
@@ -178,16 +193,32 @@ elements.onboardingRelay.addEventListener("input", () => {
   elements.onboardingRelayInfo.textContent = "The relay will be verified before this persona is created.";
 });
 $("#verifyRelay").addEventListener("click", () => run(verifyRelay));
-$("#createInvitation").addEventListener("click", () => run(createInvitation));
-$("#shareInvitation").addEventListener("click", () => run(shareInvitation));
-$("#copyInvitation").addEventListener("click", () => run(copyInvitation));
-$("#pasteAndPair").addEventListener("click", () => run(pasteAndPair));
-$("#inspectInvitation").addEventListener("click", () => run(inspectInvitation));
-$("#acceptInvitation").addEventListener("click", () => run(acceptInvitation));
-$("#resumePairings").addEventListener("click", () => run(resumeAllPairings));
-elements.startRelayVisibility.addEventListener("click", () => run(startRelayVisibility));
-elements.findRelayPeers.addEventListener("click", () => run(findRelayPeers));
-elements.stopRelayPairing.addEventListener("click", () => run(stopRelayPairing));
+if (legacyDirectEnabled) {
+  $("#createInvitation").addEventListener("click", () => run(createInvitation));
+  $("#shareInvitation").addEventListener("click", () => run(shareInvitation));
+  $("#copyInvitation").addEventListener("click", () => run(copyInvitation));
+  $("#pasteAndPair").addEventListener("click", () => run(pasteAndPair));
+  $("#inspectInvitation").addEventListener("click", () => run(inspectInvitation));
+  $("#acceptInvitation").addEventListener("click", () => run(acceptInvitation));
+  $("#resumePairings").addEventListener("click", () => run(resumeAllPairings));
+  elements.startRelayVisibility.addEventListener("click", () => run(startRelayVisibility));
+  elements.findRelayPeers.addEventListener("click", () => run(findRelayPeers));
+  elements.stopRelayPairing.addEventListener("click", () => run(stopRelayPairing));
+  elements.sendMessage.addEventListener("click", () => runMessaging(sendMessage));
+  elements.resumeOutbox.addEventListener("click", () => runMessaging(resumeSelectedOutbox));
+  elements.syncMessages.addEventListener("click", () => runMessaging(syncSelectedMessages));
+  elements.retryRouteTeardown.addEventListener("click", () => runMessaging(retrySelectedRouteTeardown));
+  elements.relationshipConsent.addEventListener("change", () => runMessaging(updateSelectedConsent));
+  elements.muteRelationship.addEventListener("click", () => runMessaging(toggleSelectedRelationshipMute));
+  elements.deliveryReceiptsEnabled.addEventListener("change", () => runMessaging(updateReceiptPreferences));
+  elements.readReceiptsEnabled.addEventListener("change", () => runMessaging(updateReceiptPreferences));
+  elements.attachmentFile.addEventListener("change", () => runMessaging(sendSelectedAttachment));
+  elements.openAttachment.addEventListener("click", () => elements.attachmentFile.click());
+} else {
+  for (const element of document.querySelectorAll("[data-legacy-direct]")) element.hidden = true;
+  elements.openAttachment.hidden = true;
+}
+$("#burnProfile").addEventListener("click", () => runMessaging(burnLocalPersona));
 elements.openPairingView.addEventListener("click", () => activateClientView("people"));
 for (const control of clientViewNavigation) {
   control.addEventListener("click", () => activateClientView(
@@ -195,7 +226,6 @@ for (const control of clientViewNavigation) {
     control
   ));
 }
-elements.sendMessage.addEventListener("click", () => runMessaging(sendMessage));
 elements.chatSearch.addEventListener("input", renderRelationshipList);
 elements.chooseChat.addEventListener("click", () => {
   $("#mobileChatPicker").append(elements.chatPicker);
@@ -203,40 +233,33 @@ elements.chooseChat.addEventListener("click", () => {
   elements.chatSearch.focus();
 });
 elements.chatChooser.addEventListener("close", () => $("#desktopChatPicker").append(elements.chatPicker));
-elements.resumeOutbox.addEventListener("click", () => runMessaging(resumeSelectedOutbox));
-elements.syncMessages.addEventListener("click", () => runMessaging(syncSelectedMessages));
-elements.retryRouteTeardown.addEventListener("click", () => runMessaging(retrySelectedRouteTeardown));
-elements.relationshipConsent.addEventListener("change", () => runMessaging(updateSelectedConsent));
-elements.muteRelationship.addEventListener("click", () => runMessaging(toggleSelectedRelationshipMute));
-elements.deliveryReceiptsEnabled.addEventListener("change", () => runMessaging(updateReceiptPreferences));
-elements.readReceiptsEnabled.addEventListener("change", () => runMessaging(updateReceiptPreferences));
-elements.attachmentFile.addEventListener("change", () => runMessaging(sendSelectedAttachment));
-elements.openAttachment.addEventListener("click", () => elements.attachmentFile.click());
 $("#lockProfile").addEventListener("click", lockProfile);
-$("#burnProfile").addEventListener("click", () => runMessaging(burnLocalPersona));
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") void resumeAfterKeyPresenceCheck();
 });
 
 async function resumeAfterKeyPresenceCheck() {
   if (await state.vault?.checkSecurityKeyPresence() === false) return;
-  await foregroundMessagingMaintenance();
+  if (legacyDirectEnabled) await foregroundMessagingMaintenance();
 }
 
 boot();
 
 async function boot() {
   await run(async () => {
+    if (!v5DirectEnabled) throw new Error("This application requires the Direct v5 release profile.");
     const wasmBinary = globalThis.__noctweaveDesktopWasmBinary;
     const wasmOptions = wasmBinary instanceof Uint8Array ? { wasmBinary } : {};
-    state.pqc = await NoctweaveOQSWasmAdapter.fromFactory(oqsFactory, wasmOptions);
+    state.pqc = legacyDirectEnabled
+      ? await NoctweaveOQSWasmAdapter.fromFactory(oqsFactory, wasmOptions)
+      : await NoctweaveOQSWasmAdapter.fromFactoryForProfile(oqsFactory, "ML-KEM-1024/ML-DSA-87", wasmOptions);
     const webcrypto = new WebCryptoPrimitives();
     state.crypto = new NoctweaveCryptoSuite({ pqc: state.pqc, webcrypto });
-    state.pairing = new NoctweaveBrowserPairingService({
-      pqc: state.pqc,
-      crypto: state.crypto,
-      relayClientFactory: makeRelayClient
-    });
+    if (legacyDirectEnabled) {
+      state.pairing = new NoctweaveBrowserPairingService({
+        pqc: state.pqc, crypto: state.crypto, relayClientFactory: makeRelayClient
+      });
+    }
     const desktopAnchorFactory = typeof globalThis.noctweaveRelationshipStateAnchorStoreFactory ===
       "function"
       ? globalThis.noctweaveRelationshipStateAnchorStoreFactory
@@ -315,7 +338,7 @@ function proxyFetch(endpoint) {
       return globalThis.__noctweaveDesktopRelayFetch({
         endpoint,
         body: typeof init?.body === "string" ? init.body : ""
-      });
+      }, init?.signal);
     }
     return fetch("/proxy/relay", {
       ...init,
@@ -334,7 +357,9 @@ function renderGate() {
   const existing = hasVault();
   elements.vaultTitle.textContent = existing ? "Unlock NoctweaveJS" : "Create your local persona";
   elements.vaultIntro.textContent = existing
-    ? "Decrypt this installation's local persona to resume its independent pairwise relationships."
+    ? legacyDirectEnabled
+      ? "Decrypt this installation's local persona to resume its independent pairwise relationships."
+      : "Unlock this installation’s Direct v5 conversations and archived relationships."
     : "Choose a label for this installation. Every peer relationship receives fresh post-quantum keys, endpoint state, and an opaque route.";
   elements.passphrase.autocomplete = existing ? "current-password" : "new-password";
   elements.creationFields.hidden = existing;
@@ -384,13 +409,16 @@ async function createVault() {
   try {
     const opened = await state.vault.initialize({
       passphrase,
-      persona: state.pairing.createPersona({ displayName })
+      persona: createBrowserPersonaState({ displayName })
     });
     elements.relay.value = state.relayVerifiedEndpoint;
     elements.relayInfo.textContent = state.relayVerifiedSummary ?? "Relay verified during onboarding.";
-    activateVaultSession(opened);
+    await activateVaultSession(opened);
     await persistRelayPreference(state.relayVerifiedEndpoint);
     showApp();
+  } catch (error) {
+    if (state.v5Controller) lockProfile();
+    throw error;
   } finally {
     elements.passphrase.value = "";
     elements.confirmation.value = "";
@@ -414,17 +442,21 @@ async function unlockVault() {
       const recovered = await state.vault.unlockBurnRecovery({ passphrase });
       await completeLocalBurn({
         persona: validateBrowserPersonaState(recovered.persona),
-        messaging: createMessagingService(recovered.encryptedStore)
+        messaging: legacyDirectEnabled ? createMessagingService(recovered.encryptedStore) : null,
+        encryptedStore: recovered.encryptedStore
       });
       return;
     }
     const opened = await state.vault.unlock({ passphrase });
-    activateVaultSession({
+    await activateVaultSession({
       ...opened,
       persona: validateBrowserPersonaState(opened.persona)
     });
     await restoreRelayPreference();
     showApp();
+  } catch (error) {
+    if (state.v5Controller) lockProfile();
+    throw error;
   } finally {
     elements.passphrase.value = "";
   }
@@ -432,24 +464,58 @@ async function unlockVault() {
 
 async function verifyOnboardingRelay() {
   const endpoint = elements.onboardingRelay.value.trim();
-  const result = await state.pairing.verifyRelay(endpoint);
+  if (!state.vault) throw new Error(browserRollbackAnchorRequirement);
+  const result = await verifyConfiguredRelay(endpoint);
   state.relayVerifiedEndpoint = endpoint;
   state.relayVerifiedSummary = `${result.endpoint.transport.toUpperCase()} route transport verified`;
   elements.onboardingRelayInfo.textContent = `${state.relayVerifiedSummary}. You can now create the local persona.`;
 }
 
-function activateVaultSession({ persona, encryptedStore }) {
+async function activateVaultSession({ persona, encryptedStore }) {
   if (!(encryptedStore instanceof EncryptedNoctweaveStore)) {
     throw new Error("The host-anchored application vault returned an invalid encryption boundary.");
   }
+  const validated = validateBrowserPersonaState(persona);
+  if (v5DirectEnabled) {
+    const { assertUsable } = state.vault.directV5BootstrapJournalHooks();
+    try {
+      await state.vault.preserveDirectV5LegacyIdentifiers();
+      if (validated.relationships.length > 0) {
+        const wasmBinary = globalThis.__noctweaveDesktopWasmBinary;
+        const wasmOptions = wasmBinary instanceof Uint8Array ? { wasmBinary } : {};
+        const verifier = await NoctweaveOQSWasmAdapter.verifierFromFactory(oqsFactory, wasmOptions);
+        assertUsable();
+        state.v4Archive = createBrowserV4ArchiveReader({
+          crypto: state.crypto,
+          pqc: verifier,
+          store: encryptedStore,
+          stateAnchorStoreFactory: state.anchorFactory,
+          assertUsable
+        });
+      }
+      assertUsable();
+      state.v5Controller = mountDirectV5Browser({
+        document, vault: state.vault, pqc: state.pqc, makeRelayClient,
+        defaultRelay: () => elements.relay.value,
+        onActivated: () => activateClientView("chats")
+      });
+    } catch (error) {
+      state.vault.lock();
+      state.v4Archive = null;
+      throw error;
+    }
+  }
   state.encryptedStore = encryptedStore;
   state.repository = state.vault;
-  state.persona = validateBrowserPersonaState(persona);
+  // The anchored vault keeps legacy route handles available for collision
+  // checks. The application session exposes completed relationships as history.
+  state.persona = v5DirectEnabled ? { ...validated, pendingPairings: [] } : validated;
   state.vaultStatus = "active";
-  state.messaging = createMessagingService(encryptedStore);
+  state.messaging = legacyDirectEnabled ? createMessagingService(encryptedStore) : null;
 }
 
 function createMessagingService(encryptedStore) {
+  if (!legacyDirectEnabled) throw new Error("Direct v4 delivery is retired in this release.");
   return new NoctweaveBrowserMessagingServiceV2({
     crypto: state.crypto,
     pqc: state.pqc,
@@ -475,8 +541,12 @@ function showApp() {
   activateClientView("chats");
   selectInitialRelationship();
   renderPersona();
-  startPairingPump();
-  startMessagePump();
+  if (legacyDirectEnabled) {
+    startPairingPump();
+    startMessagePump();
+  } else if (state.v4Archive) {
+    void loadSelectedArchive();
+  }
 }
 
 function activateClientView(view, selectedControl = null) {
@@ -506,9 +576,12 @@ function lockProfile() {
   stopPairingPump();
   stopMessagePump();
   state.repository = null;
+  state.v5Controller?.close();
+  state.v5Controller = null;
   state.vault?.lock();
   state.encryptedStore = null;
   state.messaging = null;
+  state.v4Archive = null;
   state.persona = null;
   state.invitation = null;
   state.invitationPairingID = null;
@@ -770,18 +843,25 @@ async function performSecurityKeyAction(operation, id = null) {
 }
 
 async function forgetVault() {
-  if (!state.persona || !state.messaging) {
-    throw new Error("Unlock the encrypted persona before deletion so live receive routes can be torn down.");
-  }
+  requireUnlocked();
   await burnLocalPersona();
 }
 
 async function verifyRelay() {
-  const result = await state.pairing.verifyRelay(elements.relay.value);
+  requireUnlocked();
+  const result = await verifyConfiguredRelay(elements.relay.value);
   state.relayVerifiedEndpoint = elements.relay.value.trim();
   state.relayVerifiedSummary = `${result.endpoint.transport.toUpperCase()} route transport verified`;
   elements.relayInfo.textContent = state.relayVerifiedSummary;
   await persistRelayPreference(state.relayVerifiedEndpoint);
+}
+
+function verifyConfiguredRelay(endpoint) {
+  if (v5DirectEnabled) {
+    const parsed = parseBrowserRelayEndpoint(endpoint);
+    if (parsed.transport !== "http" || !parsed.useTLS) throw new Error("Direct v5 requires an HTTPS relay.");
+  }
+  return verifyBrowserRelay(endpoint, {}, { crypto: state.crypto, relayClientFactory: makeRelayClient });
 }
 
 async function persistRelayPreference(endpoint) {
@@ -1441,7 +1521,30 @@ function selectRelationship(relationshipID) {
   state.messageSyncStatus = "Opening encrypted relationship state…";
   activateClientView("chats");
   renderPersona();
-  void runMessaging(() => refreshSelectedMessages({ resumeOutbound: true, synchronize: true }));
+  if (state.v4Archive) {
+    void loadSelectedArchive();
+  } else if (legacyDirectEnabled) {
+    void runMessaging(() => refreshSelectedMessages({ resumeOutbound: true, synchronize: true }));
+  }
+}
+
+async function loadSelectedArchive() {
+  const relationship = selectedRelationship();
+  const archive = state.v4Archive;
+  if (!relationship || !archive || state.messageBusy) return;
+  const session = messageOperationSession(relationship);
+  state.messageBusy = true;
+  renderSelectedMessages();
+  try {
+    const snapshot = await archive.readArchive(relationship);
+    if (!session.isCurrent()) return;
+    state.messageSnapshot = snapshot;
+    state.messageSyncStatus = "Archived Direct v4 relationship. Read-only history.";
+  } catch (error) {
+    if (session.isCurrent()) state.messageSyncStatus = `Unable to open archived history: ${displayError(error)}`;
+  } finally {
+    session.finish();
+  }
 }
 
 function startMessagePump() {
@@ -1457,10 +1560,12 @@ function stopMessagePump() {
 
 function messageOperationSession(relationship = null) {
   const messaging = state.messaging;
+  const archive = state.v4Archive;
   const repository = state.repository;
-  const sameSession = () => state.messaging === messaging && state.repository === repository;
+  const sameSession = () => state.messaging === messaging && state.v4Archive === archive && state.repository === repository;
   return {
     messaging,
+    archive,
     isCurrent: () => sameSession() && Boolean(state.persona) &&
       !elements.app.hidden &&
       (relationship === null || state.selectedRelationshipID === relationship.relationshipID),
@@ -1858,18 +1963,22 @@ async function persistRuntimeRelationship({ relationship }, messaging, repositor
 
 async function burnLocalPersona() {
   requireUnlocked();
-  if (!confirm("Burn this local persona, tear down every live receive route, and erase all local relationship state? There is no recovery.")) return;
+  const prompt = legacyDirectEnabled
+    ? "Burn this local persona, tear down every live receive route, and erase all local relationship state? There is no recovery."
+    : "Permanently erase this local persona, conversations, and archives from this device?";
+  if (!confirm(prompt)) return;
   if (state.messageBusy) throw new Error("Messaging is already working.");
   state.messageBusy = true;
   renderSelectedMessages();
   let began = false;
   try {
+    state.v5Controller?.close();
     await state.vault.beginBurn();
     state.vaultStatus = "burning";
     began = true;
-    await completeLocalBurn({ persona: state.persona, messaging: state.messaging });
+    await completeLocalBurn({ persona: state.persona, messaging: state.messaging, encryptedStore: state.encryptedStore });
   } catch (error) {
-    if (began) lockProfile();
+    if (began || v5DirectEnabled) lockProfile();
     throw error;
   } finally {
     state.messageBusy = false;
@@ -1877,8 +1986,17 @@ async function burnLocalPersona() {
   }
 }
 
-async function completeLocalBurn({ persona, messaging }) {
+async function completeLocalBurn({ persona, messaging, encryptedStore }) {
   const burnedRelationships = [...persona.relationships];
+  if (v5DirectEnabled) {
+    await eraseBrowserApplicationArchives({
+      vault: state.vault, crypto: state.crypto, store: encryptedStore,
+      stateAnchorStoreFactory: state.anchorFactory, relationships: burnedRelationships
+    });
+    state.vaultStatus = "burned";
+    lockProfile();
+    return;
+  }
   const result = await executeAnchoredBrowserLocalBurnV2({
     vault: state.vault,
     messaging,
@@ -1943,7 +2061,9 @@ async function downloadReceivedAttachment(eventID) {
   let bytes;
   let objectURL;
   try {
-    const result = await session.messaging.downloadAttachment({ relationship, eventID });
+    const result = session.archive
+      ? { downloaded: await session.archive.readArchivedAttachment(relationship, eventID), snapshot: state.messageSnapshot }
+      : await session.messaging.downloadAttachment({ relationship, eventID });
     bytes = result.downloaded.bytes;
     // A delayed relay fetch can finish after the profile has locked or reopened.
     // Never hand its plaintext to the host once that messaging session is gone.
@@ -1994,6 +2114,7 @@ function renderPersona() {
 function renderRelationshipList() {
   if (!state.persona) return;
   const relationships = state.persona.relationships;
+  $("#directV4Archive").hidden = v5DirectEnabled && relationships.length === 0;
   const query = elements.chatSearch.value.trim().toLocaleLowerCase();
   const visible = relationships.filter((relationship) =>
     relationship.peerIdentity.relationshipPseudonym.toLocaleLowerCase().includes(query));
@@ -2033,6 +2154,7 @@ function renderSelectedMessages() {
     return;
   }
   const relationship = selectedRelationship();
+  const archived = v5DirectEnabled && relationship !== null;
   const snapshot = state.messageSnapshot;
   const availability = snapshot?.availability ?? null;
   for (const choice of elements.relationshipList.querySelectorAll(".relationshipChoice")) {
@@ -2042,7 +2164,8 @@ function renderSelectedMessages() {
     ? relationship.peerIdentity.relationshipPseudonym
     : "No relationship selected";
   elements.selectedRelationshipState.textContent = availability?.message ??
-    (relationship ? state.messageSyncStatus : "Complete a fresh pairing to begin messaging.");
+    (relationship ? state.messageSyncStatus
+      : v5DirectEnabled ? "No archived Direct v4 relationship selected." : "Complete a fresh pairing to begin messaging.");
   elements.selectedRelationshipState.dataset.state = availability?.maintenanceState ?? "unavailable";
   elements.outboxStatus.textContent = state.messageSyncStatus;
   elements.attachmentStatus.textContent = browserMessagingAttachmentStatus;
@@ -2053,9 +2176,9 @@ function renderSelectedMessages() {
   elements.resumeOutbox.disabled = !relationship || availability?.consent === "blocked" ||
     availability?.routeTeardownState !== null || state.messageBusy;
   elements.syncMessages.disabled = !availability?.canReceive || state.messageBusy;
-  elements.syncMessages.hidden = !relationship || !/(paused|failed|error)/i.test(state.messageSyncStatus);
+  elements.syncMessages.hidden = archived || !relationship || !/(paused|failed|error)/i.test(state.messageSyncStatus);
   elements.syncMessages.textContent = "Retry sync";
-  elements.resumeOutbox.hidden = !relationship;
+  elements.resumeOutbox.hidden = archived || !relationship;
   const teardownPending = availability?.routeTeardownState === "pending";
   elements.retryRouteTeardown.hidden = !teardownPending;
   elements.retryRouteTeardown.disabled = !teardownPending || state.messageBusy;
@@ -2064,7 +2187,7 @@ function renderSelectedMessages() {
   elements.relationshipConsent.disabled = policyLocked;
   elements.relationshipConsent.value = relationship?.localPolicy.consent ?? "accepted";
   elements.muteRelationship.disabled = policyLocked;
-  elements.muteRelationship.hidden = !relationship;
+  elements.muteRelationship.hidden = !relationship || archived;
   elements.muteRelationship.textContent = availability?.muted ? "Unmute" : "Mute 8 hours";
   elements.deliveryReceiptsEnabled.disabled = policyLocked;
   elements.readReceiptsEnabled.disabled = policyLocked;
@@ -2084,7 +2207,9 @@ function renderSelectedMessages() {
       const title = document.createElement("h2");
       title.textContent = "Welcome to Noctweave";
       const explanation = document.createElement("p");
-      explanation.textContent = "Start with a one-use invitation. Every conversation receives independent secure relationship authority and encryption state.";
+      explanation.textContent = v5DirectEnabled
+        ? "Previous Direct v4 conversations are available here as local history."
+        : "Start with a one-use invitation. Every conversation receives independent secure relationship authority and encryption state.";
       const add = document.createElement("button");
       add.type = "button";
       add.textContent = "Add Contact";
@@ -2094,7 +2219,9 @@ function renderSelectedMessages() {
       const title = document.createElement("h2");
       title.textContent = "No messages yet";
       const explanation = document.createElement("p");
-      explanation.textContent = "Messages in this disposable relationship will appear here.";
+      explanation.textContent = archived
+        ? "This archive contains no local messages."
+        : "Messages in this disposable relationship will appear here.";
       empty.append(title, explanation);
     }
     elements.messageList.replaceChildren(empty);
@@ -2116,7 +2243,7 @@ function renderSelectedMessages() {
     item.append(text, metadata);
     if (message.direction === "inbound" && message.contentKind === "attachment") {
       const download = pairingButton(
-        document.documentElement.dataset.runtime === "desktop"
+        archived ? "Open cached attachment" : document.documentElement.dataset.runtime === "desktop"
           ? "Save verified attachment…"
           : "Download verified attachment",
         () => runMessaging(() => downloadReceivedAttachment(message.eventID)),
@@ -2132,7 +2259,7 @@ function renderSelectedMessages() {
       markRead.disabled = state.messageBusy;
       item.append(markRead);
     }
-    if (message.direction === "outbound" &&
+    if (!archived && message.direction === "outbound" &&
         ["retryableFailure", "permanentFailure"].includes(message.intentStatus)) {
       const discard = pairingButton("Discard unsent copy", () =>
         runMessaging(() => discardOutbound(message.clientTransactionId)), "danger");
@@ -2168,6 +2295,7 @@ function attachmentDownloadName(mimeType) {
 
 function renderPendingPairings() {
   if (!state.persona) return;
+  if (!legacyDirectEnabled) return;
   const pairings = state.persona.pendingPairings;
   if (pairings.length === 0) {
     elements.pendingPairingList.textContent = "No pending rendezvous.";
@@ -2270,14 +2398,15 @@ async function run(operation) {
 
 async function runMessaging(operation) {
   const messaging = state.messaging;
+  const archive = state.v4Archive;
   elements.status.textContent = "Working";
   elements.error.textContent = "";
   try {
     await operation();
-    if (state.messaging !== messaging) return;
+    if (state.messaging !== messaging || state.v4Archive !== archive) return;
     elements.status.textContent = "Ready";
   } catch (error) {
-    if (state.messaging !== messaging) return;
+    if (state.messaging !== messaging || state.v4Archive !== archive) return;
     elements.status.textContent = "Error";
     const message = displayError(error);
     elements.error.textContent = message;

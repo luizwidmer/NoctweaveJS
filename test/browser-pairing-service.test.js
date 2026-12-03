@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import oqsFactory from "../wasm/dist/noctweave_oqs.js";
 import {
-  NoctweaveBrowserPairingService,
   NoctweaveCryptoSuite,
   NoctweaveOQSWasmAdapter,
   WebCryptoPrimitives,
@@ -14,6 +13,7 @@ import {
   validateBrowserDisplayName,
   validateBrowserPersonaState
 } from "../src/index.js";
+import { NoctweaveBrowserPairingService } from "../src/browser-pairing-service.js";
 
 test("browser personas persist independent crash-resumable pairing machines", async () => {
   const service = await pairingService();

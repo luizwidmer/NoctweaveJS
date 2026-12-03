@@ -1,0 +1,31 @@
+{
+  "profile": "nw.call-v2.ml-kem-1024.hkdf-sha384.aes-256-gcm",
+  "callID": "7D5A399D-D3B1-487A-9BDD-2D2F04B93476",
+  "candidateID": "2566A7F0-E735-4E4A-B0EB-2AF080EAA024",
+  "createdAt": "2031-02-27T13:46:40Z",
+  "expiresAt": "2031-02-27T13:51:40Z",
+  "answerAt": "2031-02-27T13:46:41Z",
+  "descriptor": "wss://relay.example/call/opaque-route",
+  "offerPublicKeyBytes": 1568,
+  "offerPublicKeyRepeatedByte": 49,
+  "kemCiphertextBytes": 1568,
+  "kemCiphertextRepeatedByte": 51,
+  "sharedSecretBytes": 32,
+  "sharedSecretRepeatedByte": 52,
+  "expectedOfferDigestBase64": "ygRYsY/DZYS33gQ/dbIr0IqGoy5MxgbsIQA83h6vDH2sI0sHQTSUNIQlA162JFUs",
+  "expectedTranscriptDigestBase64": "GZ+IsIe9fJNCEayD1wn/ZrX1Wj/xmyvkN0fLqKlrb8psflrISJOfcIm7WLaCuAu4",
+  "expectedRootKeyBase64": "hBoYuowEUahqZhSER1tJgDAktl7yz+3lGD7FRHLnwDe12Dr72S7/VrlByB7Z/Qhw",
+  "expectedInitiatorMediaKeyEpoch0Base64": "N/+eSHLueFWRoFxbITY3d1Hohy2UrgsorrPY7TFDo+k=",
+  "mediaFrame": {
+    "trackID": 1,
+    "timestamp": 960,
+    "flags": 1,
+    "payloadBase64": "AQID",
+    "targetByteCount": 512,
+    "paddingRepeatedByte": 165,
+    "expectedCiphertextBase64": "LhLwUjVfDY167QDLw1N0AfyEIM7J3PAhTBH9H/0UMyJfvt2ehTanDogLZSNu0wfEz+xPuHlsUZvlSIY5EX8J0AeWCbxhZLYsge/0lfJCX3otwxC/j8SXkDdhTI38t1vOyElCXS89sB10GbnK3dYw5gjfmO5iBg+oHtFUzWAooaeliNPJRo4kJKYTtruvmL6M6Vjt4/gVWkUMxrNObUUoVXCf3VKlD2BTgIFsAV6CoUgYoaKPKJtCIrk1wHke0ianYkRCUClCZIiXSCqQTGRdnguCJEwaz1Bcfpo4t4AKcVKHB8gc7GOB2VHrKvPzFLChyqdMvxr9jlftetvSXOVoayFXI5EW8uhlcti3RCXXmnsQWjUCwKAZzNsfEKoIR76MRqWgP5Qlcf125qy2dic8VcAFOI/6KNUFjR4PbTlvt/r9i1DJdfdqTdRpZPgP+dCUD46Nwrbn4UmDh2CU4B3ZDHw3lldmB7bdCis4QP2znx5SzMt171xw9Nz9kCfwHGBSg2QbXfZaN9Jhq+m8UftK2QIvU+oIxqPbuZp1vFgSyaz9Dy3ajXM6fstH6NeNf0el7RZyKwcRgIU7Ql9UiXV2HzOeOIACbD3k/lre81574rzkw+cH8G++KljWpY1lXUYDEzSgZymoeNTOZ5Gj/T3fmzDD/75szGsDBNsX4YNWvfA="
+  },
+  "directTranscriptHashBase64": "NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1",
+  "initiatorDirectRole": "responder",
+  "relationshipBindingBase64": "dB4EIkdVBeEvt4hz5enAKX725XEBzdJlslvSJ7NHhF9e3vG5vlcLGFvDMAAPXrdZ"
+}

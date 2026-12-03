@@ -1238,85 +1238,108 @@ export class DurablePairwiseMessagingRuntimeV2 {
     });
   }
 
-  async downloadAttachment(eventID) {
+  /** Reads only confirmed local history from an existing anchored relationship. */
+  async readArchive() {
     return this.serialized(async () => {
-      let state = await this.ensureState();
-      const normalizedEventID = canonicalUUID(eventID, "Attachment event ID");
-      const receivedIndex = state.receivedEvents.findIndex(({ event }) =>
-        event.id === normalizedEventID
+      const state = await this.#loadCommittedState();
+      const sent = state?.intents.filter(({ event, status }) =>
+        event.kind === "application" && status === "relayAccepted").map(publicIntent) ?? [];
+      const received = state?.receivedEvents.filter(({ event }) => event.kind === "application").map(publicReceivedEvent) ?? [];
+      return Object.freeze({ sent: Object.freeze(sent), received: Object.freeze(received) });
+    });
+  }
+
+  /** Opens a fully cached received attachment without constructing a relay client. */
+  async readArchivedAttachment(eventID) {
+    return this.serialized(async () => this.#readAttachment(await this.#loadCommittedState(), eventID, false));
+  }
+
+  async downloadAttachment(eventID) {
+    return this.serialized(async () => this.#readAttachment(await this.ensureState(), eventID, true));
+  }
+
+  async #readAttachment(state, eventID, allowRelay) {
+    const normalizedEventID = canonicalUUID(eventID, "Attachment event ID");
+    const receivedIndex = state?.receivedEvents.findIndex(({ event }) =>
+      event.id === normalizedEventID
+    );
+    let received = state?.receivedEvents[receivedIndex];
+    if (!received || received.projection?.kind !== "attachment") {
+      throw new DurablePairwiseMessagingV2Error(
+        "unknownAttachment",
+        "The received attachment event is not available in this relationship."
       );
-      let received = state.receivedEvents[receivedIndex];
-      if (!received || received.projection?.kind !== "attachment") {
+    }
+    const descriptor = validateDirectAttachmentDescriptorV1(received.projection.descriptor);
+    const runtime = validateAttachmentRuntimeMetadata(received.projection._attachmentRuntime);
+    const relay = allowRelay ? await this.relayClientFactory(runtime.relay) : null;
+    if (allowRelay && typeof relay?.fetchAttachment !== "function") {
+      throw new TypeError("Relay client must implement fetchAttachment(...).");
+    }
+    const messageKey = decodeCanonicalBase64(
+      runtime.messageKey,
+      32,
+      "Attachment message key"
+    );
+    const plaintext = new Uint8Array(descriptor.byteCount);
+    try {
+      for (let chunkIndex = 0; chunkIndex < descriptor.chunkCount; chunkIndex += 1) {
+        const storedChunks = received.projection._attachmentChunks ?? [];
+        let stored = storedChunks.find(({ chunk }) => chunk.chunkIndex === chunkIndex) ?? null;
+        let chunk;
+        if (stored === null) {
+          if (!allowRelay) {
+            throw new DurablePairwiseMessagingV2Error(
+              "attachmentNotCached",
+              "The archived attachment is unavailable offline."
+            );
+          }
+          chunk = validateDirectAttachmentRelayChunkV1(
+            await relay.fetchAttachment({ attachmentId: descriptor.id, chunkIndex }),
+            descriptor
+          );
+          stored = attachmentDownloadRecord(received.event.id, chunk);
+          // Each encrypted chunk is immutable and durable before plaintext
+          // is returned to the caller. A crash can refetch a missing chunk;
+          // it never writes plaintext to browser or host storage.
+          const candidate = clone(state);
+          const candidateProjection = candidate.receivedEvents[receivedIndex].projection;
+          candidateProjection._attachmentChunks ??= [];
+          candidateProjection._attachmentChunks.push(stored);
+          candidate.updatedAt = monotonicStateTimestamp(candidate, swiftISODate());
+          await this.saveCandidate(candidate);
+          state = candidate;
+          received = state.receivedEvents[receivedIndex];
+        } else {
+          chunk = validateAttachmentDownloadRecord(stored, received.event.id, descriptor);
+        }
+        const decrypted = await decryptDirectAttachmentChunkV1({
+          crypto: this.crypto,
+          descriptor,
+          messageKey,
+          conversationId: runtime.conversationId,
+          sessionId: runtime.sessionId,
+          messageCounter: runtime.messageCounter,
+          chunk
+        });
+        const offset = chunkIndex * descriptor.chunkSize;
+        plaintext.set(decrypted, offset);
+        decrypted.fill(0);
+      }
+      const digest = base64(await this.crypto.sha256(plaintext));
+      if (digest !== descriptor.sha256) {
         throw new DurablePairwiseMessagingV2Error(
-          "unknownAttachment",
-          "The received attachment event is not available in this relationship."
+          "attachmentDigestMismatch",
+          "The decrypted attachment does not match its authenticated descriptor."
         );
       }
-      const descriptor = validateDirectAttachmentDescriptorV1(received.projection.descriptor);
-      const runtime = validateAttachmentRuntimeMetadata(received.projection._attachmentRuntime);
-      const relay = await this.relayClientFactory(runtime.relay);
-      if (typeof relay?.fetchAttachment !== "function") {
-        throw new TypeError("Relay client must implement fetchAttachment(...).");
-      }
-      const messageKey = decodeCanonicalBase64(
-        runtime.messageKey,
-        32,
-        "Attachment message key"
-      );
-      const plaintext = new Uint8Array(descriptor.byteCount);
-      try {
-        for (let chunkIndex = 0; chunkIndex < descriptor.chunkCount; chunkIndex += 1) {
-          const storedChunks = received.projection._attachmentChunks ?? [];
-          let stored = storedChunks.find(({ chunk }) => chunk.chunkIndex === chunkIndex) ?? null;
-          let chunk;
-          if (stored === null) {
-            chunk = validateDirectAttachmentRelayChunkV1(
-              await relay.fetchAttachment({ attachmentId: descriptor.id, chunkIndex }),
-              descriptor
-            );
-            stored = attachmentDownloadRecord(received.event.id, chunk);
-            // Each encrypted chunk is immutable and durable before plaintext
-            // is returned to the caller. A crash can refetch a missing chunk;
-            // it never writes plaintext to browser or host storage.
-            const candidate = clone(state);
-            const candidateProjection = candidate.receivedEvents[receivedIndex].projection;
-            candidateProjection._attachmentChunks ??= [];
-            candidateProjection._attachmentChunks.push(stored);
-            candidate.updatedAt = monotonicStateTimestamp(candidate, swiftISODate());
-            await this.saveCandidate(candidate);
-            state = candidate;
-            received = state.receivedEvents[receivedIndex];
-          } else {
-            chunk = validateAttachmentDownloadRecord(stored, received.event.id, descriptor);
-          }
-          const decrypted = await decryptDirectAttachmentChunkV1({
-            crypto: this.crypto,
-            descriptor,
-            messageKey,
-            conversationId: runtime.conversationId,
-            sessionId: runtime.sessionId,
-            messageCounter: runtime.messageCounter,
-            chunk
-          });
-          const offset = chunkIndex * descriptor.chunkSize;
-          plaintext.set(decrypted, offset);
-          decrypted.fill(0);
-        }
-        const digest = base64(await this.crypto.sha256(plaintext));
-        if (digest !== descriptor.sha256) {
-          throw new DurablePairwiseMessagingV2Error(
-            "attachmentDigestMismatch",
-            "The decrypted attachment does not match its authenticated descriptor."
-          );
-        }
-        return Object.freeze({ descriptor, bytes: plaintext });
-      } catch (error) {
-        plaintext.fill(0);
-        throw error;
-      } finally {
-        messageKey.fill(0);
-      }
-    });
+      return Object.freeze({ descriptor, bytes: plaintext });
+    } catch (error) {
+      plaintext.fill(0);
+      throw error;
+    } finally {
+      messageKey.fill(0);
+    }
   }
 
   async uploadAttachmentChunks(intent, relayEndpoint) {
@@ -1537,7 +1560,7 @@ export class DurablePairwiseMessagingRuntimeV2 {
     });
   }
 
-  async ensureState() {
+  async #loadCommittedState() {
     if (this.destroyed) {
       throw new DurablePairwiseMessagingV2Error(
         "relationshipDestroyed",
@@ -1584,6 +1607,12 @@ export class DurablePairwiseMessagingRuntimeV2 {
       return stored;
     }
     this.currentAnchor = null;
+    return null;
+  }
+
+  async ensureState() {
+    const committed = await this.#loadCommittedState();
+    if (committed !== null) return committed;
     const now = swiftISODate();
     const initial = {
       stateSchema: STATE_SCHEMA,

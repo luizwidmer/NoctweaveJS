@@ -89,6 +89,26 @@ test("desktop attachment export cancellation and digest mismatch write no file",
   }
 });
 
+test("desktop export verifies SHA-384 and accepts the full Direct v5 attachment size", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "noctweave-v5-attachment-export-"));
+  try {
+    const exporter = new DesktopAttachmentExporter({ selectDirectory: async () => directory });
+    const bytes = Buffer.alloc(8 * 1024 * 1024, 0xa5);
+    const sha384 = createHash("sha384").update(bytes).digest("base64");
+    const request = { mimeType: "application/octet-stream", byteCount: bytes.length, sha384 };
+    await assert.rejects(() => exporter.authorize({ ...request, byteCount: bytes.length + 1 }), /invalid byte count/);
+    await assert.rejects(() => exporter.authorize({ ...request, sha256: sha384 }), /metadata is invalid/);
+    await assert.rejects(() => exporter.authorize({ ...request, sha384: "YQ==" }), /digest is invalid/);
+    const { token } = await exporter.authorize(request);
+    const result = await exporter.write({ token, bytesBase64: bytes.toString("base64") });
+    assert.equal(result.byteCount, bytes.length);
+    assert.equal(createHash("sha384").update(await readFile(join(directory, result.fileName))).digest("base64"), sha384);
+    assert.equal((await lstat(join(directory, result.fileName))).mode & 0o777, 0o600);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("desktop attachment export rejects oversized metadata and a symlink destination", async () => {
   const directory = await mkdtemp(join(tmpdir(), "noctweave-attachment-export-"));
   const link = `${directory}-link`;

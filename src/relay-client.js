@@ -28,8 +28,8 @@ import { bytes, WebCryptoPrimitives } from "./crypto/webcrypto.js";
 import {
   createNoctweaveNetHostPutV1,
   validateNoctweaveNetHostObjectID,
-  verifyNoctweaveNetHostFetchV1,
-  verifyNoctweaveNetHostingReceiptV1
+  verifyNoctweaveNetHostFetchV2,
+  verifyNoctweaveNetHostingReceiptV2
 } from "./noctweave-net-host-v1.js";
 import { parseExactJSON } from "./strict-json.js";
 
@@ -42,6 +42,7 @@ const DEFAULT_MAX_REQUEST_BYTES = 2 * 1024 * 1024;
 const ABSOLUTE_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 const ABSOLUTE_MAX_REQUEST_BYTES = 8 * 1024 * 1024;
 const DEFAULT_TCP_PORT = 9339;
+const NUMERIC_LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "[::1]", "0:0:0:0:0:0:0:1"]);
 
 export const relayClientPolicyDefaults = Object.freeze({
   timeoutMs: DEFAULT_TIMEOUT_MS,
@@ -251,6 +252,25 @@ export class NoctweaveRelayClient {
     return response.chunk;
   }
 
+  async createMediaBlob(request, options = {}) {
+    const response = await this.send(relayRequests.createMediaBlob(request), options);
+    return response.blob;
+  }
+
+  async uploadMediaBlob(request, options = {}) {
+    const response = await this.send(relayRequests.uploadMediaBlob(request), options);
+    return response.chunk;
+  }
+
+  async fetchMediaBlob(request, options = {}) {
+    const response = await this.send(relayRequests.fetchMediaBlob(request), options);
+    return response.chunk;
+  }
+
+  async releaseMediaBlob(request, options = {}) {
+    await this.send(relayRequests.releaseMediaBlob(request), options);
+  }
+
   async registerFederationNode(request, options = {}) {
     const relayRequest = relayRequests.registerFederationNode(request);
     const response = await this.send(relayRequest, options);
@@ -281,9 +301,7 @@ export class NoctweaveRelayClient {
       options
     );
     if (response.receipt.byteCount !== prepared.byteCount ||
-        !await verifyNoctweaveNetHostingReceiptV1(response.receipt, {
-          subtle: options.subtle ?? globalThis.crypto?.subtle
-        })) {
+        !await verifyNoctweaveNetHostingReceiptV2(response.receipt)) {
       throw new TypeError("Noctweave Net host put receipt verification failed.");
     }
     this.verifyExpectedNetHostSigningKey(response.receipt, options);
@@ -301,11 +319,10 @@ export class NoctweaveRelayClient {
       relayRequests.getNetHostObject({ objectID: normalizedObjectID }),
       options
     );
-    const fetched = await verifyNoctweaveNetHostFetchV1(
+    const fetched = await verifyNoctweaveNetHostFetchV2(
       this.netHostCrypto(options, false),
       response.object,
-      normalizedObjectID,
-      { subtle: options.subtle ?? globalThis.crypto?.subtle }
+      normalizedObjectID
     );
     this.verifyExpectedNetHostSigningKey(fetched.receipt, options);
     return fetched;
@@ -368,6 +385,10 @@ export class NoctweaveRelayClient {
 
   async send(request, options = {}) {
     const authenticated = validateRelayRequestEnvelopeV2(this.withAuthToken(request));
+    if (authenticated.module === "nw.media-blobs" && !this.endpoint.useTLS &&
+        !NUMERIC_LOOPBACK_HOSTS.has(this.endpoint.host)) {
+      throw new TypeError("Media blob transport requires TLS or a numeric loopback endpoint.");
+    }
     const timeoutMs = normalizedTimeout(options.timeoutMs ?? this.timeoutMs);
 
     if (this.endpoint.transport === "websocket") {
@@ -376,11 +397,14 @@ export class NoctweaveRelayClient {
     if (this.endpoint.transport === "tcp") {
       throw new Error("Browser JavaScript clients support HTTP/HTTPS and WebSocket/WSS relay endpoints, not raw TCP.");
     }
-    return this.sendHTTP(authenticated, timeoutMs);
+    return this.sendHTTP(authenticated, timeoutMs, options.signal);
   }
 
-  async sendHTTP(request, timeoutMs) {
+  async sendHTTP(request, timeoutMs, signal) {
     const controller = new AbortController();
+    const abort = () => controller.abort(signal.reason);
+    signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) abort();
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const body = encodedRequest(request, this.policy.maxRequestBytes);
@@ -404,6 +428,7 @@ export class NoctweaveRelayClient {
       return decodeRelayResponse(text, request);
     } finally {
       clearTimeout(timeout);
+      signal?.removeEventListener("abort", abort);
     }
   }
 
@@ -494,7 +519,7 @@ export class NoctweaveRelayClient {
       options.expectedHostSigningPublicKey,
       "Expected Noctweave Net host signing public key"
     );
-    if (expected.byteLength !== 32 || base64(expected) !== receipt.signingPublicKey) {
+    if (base64(expected) !== receipt.signingPublicKey) {
       throw new TypeError("Noctweave Net hosting receipt is not bound to the expected relay key.");
     }
   }

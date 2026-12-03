@@ -36,7 +36,7 @@ labels.
 
 ## Quick start
 
-Requires Node.js 20+ and Bun 1.4.4+. Run the browser client from a source checkout:
+Requires Node.js 22+ and Bun 1.4.5+. Run the browser client from a source checkout:
 
 ```sh
 git clone https://github.com/luizwidmer/NoctweaveJS.git
@@ -46,9 +46,11 @@ npm run dev:client
 ```
 
 Open the local address printed by the development server. Choose an explicit
-storage profile, check a relay you control, and create an encrypted local
-persona. For the desktop wrapper, use `bun run desktop:dev`; hardware-key
-support also requires the [native helper setup](INTEGRATION_GUIDE.md#hardware-security-key-unlock).
+storage profile, check an HTTPS relay you control, and create an encrypted local
+persona. Direct messaging uses fresh v5 relationships. Existing v4 history is
+available locally as a read-only archive. For the desktop wrapper, use
+`bun run desktop:dev`. Hardware-key support also requires the
+[native helper setup](INTEGRATION_GUIDE.md#hardware-security-key-unlock).
 
 The optional Groups page uses a local Core companion. Interactive server runs
 display a fresh token once in the terminal; enter it on the Groups page. The
@@ -124,16 +126,9 @@ onboarding exposes the limitation and keeps persona creation disabled.
 - Route responses are exact-field decoded and bound to the initiating request.
 - Endpoint manifests advertise exact module and application-content major-version
   capabilities; two-field manifests without `contentTypes` are invalid.
-- Direct-v4 authenticates the shared content families in its session transcript
-  and refuses outbound application or receipt types the peer did not advertise.
-- Signed-prekey freshness gates only a new bootstrap at its authenticated send
-  time. Established sessions remain valid after prekey expiry, and bounded
-  retired private prekeys admit delayed pre-expiry bootstraps within the receive
-  retention window.
-- Relationship route updates, targeted route probes, and endpoint-prekey updates
-  use independently signed, relationship-scoped control frames.
-- Unknown application content may be retained. Unknown authenticated controls are
-  quarantined, and malformed known controls fail closed without mutating state.
+- Direct v5 uses fresh generation 2 relationships with explicit ML-KEM-1024
+  and ML-DSA-87. The SDK retains Direct v4 wire decoding and verification
+  for archived relationships.
 
 Noctweave relays route and retain ciphertext. They are not plaintext processors,
 key escrow services, identity providers, or required notification providers.
@@ -148,10 +143,10 @@ npm run desktop:test
 npm run typecheck:desktop
 ```
 
-The desktop host pins Electrobun 2.0.5 and retains its Bun main process. Its
-paired desktop toolchain includes Bun 1.4.4; CI also uses Bun 1.4.4.
-Desktop prepare, build, dev, and watch commands reject a host Bun older than
-1.4.4 before starting Electrobun; `engines.bun` alone does not enforce this.
+The desktop host pins Electrobun 2.0.8, which packages Bun 1.4.4 for its main
+process. Source tooling requires Bun 1.4.5 or newer, and CI uses Bun 1.4.5.
+Desktop prepare, build, dev, and watch commands check the host version before
+starting Electrobun.
 `desktop:prepare` verifies the paired build tools in an owner-only
 `.local/hutch-store` on macOS and Linux, or `%LOCALAPPDATA%/NoctweaveJS/hutch-store`
 on Windows, and projects the SDK into the ignored `.hutch/devkit` directory.
@@ -169,9 +164,11 @@ companion state, checkout metadata, host scripts, and symlink targets are not
 public files. Group admission links must match the group selected in the UI
 before the companion invokes the CLI.
 
-The checked-in liboqs WASM artifact is the reference post-quantum runtime. To
-rebuild it, provide Emscripten 6.0.1 and a liboqs checkout at the pinned commit,
-then run:
+The checked-in liboqs WASM artifact is the reference post-quantum runtime.
+Build it with Emscripten 7.0.1 at compiler revision
+`ac0578743420bcbe9a4f77d0b6599c25f8d43702` and the pinned liboqs 0.16.0
+checkout. The official SDK uses build revision
+`9146b21a8350e85c9934cf570f7a6ceb7470623b`. [SDK release and archive hashes](https://github.com/emscripten-core/emsdk/commit/a7c808831a666cc903fedb906c171a718cd97341)
 
 ```sh
 git clone https://github.com/open-quantum-safe/liboqs.git vendor/liboqs
@@ -180,6 +177,18 @@ npm run build:oqs-wasm
 ```
 
 Set `NOCTWEAVE_LIBOQS_DIR` when the pinned liboqs checkout lives elsewhere.
+
+Verify the checked-in loader and module with `shasum -a 256`.
+
+```text
+9608fb1bdd935d662b560a6acbb515e6acd9177b690dae16555d21f2014d4a39  wasm/dist/noctweave_oqs.js
+c9133bbbf1e8974f47182e28811728de1995d2cd95af368b0678f899599081b4  wasm/dist/noctweave_oqs.wasm
+```
+
+The WASM adapter defaults to ML-KEM-768 and ML-DSA-65 for existing Noctweave
+protocol flows. For integrations that explicitly select ML-KEM-1024 and
+ML-DSA-87, call `NoctweaveOQSWasmAdapter.fromFactoryForProfile(oqsFactory,
+"ML-KEM-1024/ML-DSA-87")`. Each WASM instance uses one profile for its lifetime.
 
 <a id="related-repositories"></a>
 
@@ -192,6 +201,7 @@ Set `NOCTWEAVE_LIBOQS_DIR` when the pinned liboqs checkout lives elsewhere.
 | [Relay client](INTEGRATION_GUIDE.md#relay-client) | Integration requirements and worked examples |
 | [Noctweb site data](INTEGRATION_GUIDE.md#noctweb-site-data) | Integration requirements and worked examples |
 | [Pairwise contact establishment](INTEGRATION_GUIDE.md#pairwise-contact-establishment) | Integration requirements and worked examples |
+| [Direct v5 bootstrap preview](INTEGRATION_GUIDE.md#direct-v5-bootstrap-preview) | Generation 2 relationship handshake with ML-KEM-1024 and ML-DSA-87 |
 | [Durable pairwise messaging](INTEGRATION_GUIDE.md#durable-pairwise-messaging) | Integration requirements and worked examples |
 | [Storage](INTEGRATION_GUIDE.md#storage) | Integration requirements and worked examples |
 

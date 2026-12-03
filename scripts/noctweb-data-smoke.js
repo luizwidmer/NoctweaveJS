@@ -1,13 +1,14 @@
+import assert from "node:assert/strict";
 import {
   NoctweaveCryptoSuite,
   NoctweaveOQSWasmAdapter,
   NoctweaveRelayClient,
-  NoctwebDataAccountAuthorityV1,
-  NoctwebDataPublisherAuthorityV1,
+  NoctwebDataAccountAuthorityV2,
+  NoctwebDataPublisherAuthorityV2,
   WebCryptoPrimitives,
-  decryptNoctwebDataJSONV1,
-  encryptNoctwebDataJSONV1,
-  verifyNoctwebDataRecordProvenanceV1
+  decryptNoctwebDataJSONV2,
+  encryptNoctwebDataJSONV2,
+  verifyNoctwebDataRecordProvenanceV2
 } from "../src/index.js";
 
 const endpoint = process.argv[2] ?? "http://127.0.0.1:9340";
@@ -17,10 +18,10 @@ if (typeof authToken !== "string" || authToken.length < 12) {
   throw new Error("Set NOCTWEAVE_RELAY_AUTH_TOKEN to the relay publisher/access password.");
 }
 const oqsFactory = (await import(new URL("../wasm/dist/noctweave_oqs.js", import.meta.url))).default;
-const pqc = await NoctweaveOQSWasmAdapter.fromFactory(oqsFactory);
+const pqc = await NoctweaveOQSWasmAdapter.fromFactoryForProfile(oqsFactory, "ML-KEM-1024/ML-DSA-87");
 const crypto = new NoctweaveCryptoSuite({ pqc, webcrypto: new WebCryptoPrimitives() });
 const relay = new NoctweaveRelayClient(endpoint, { crypto, authToken });
-const publisher = await NoctwebDataPublisherAuthorityV1.generate({
+const publisher = await NoctwebDataPublisherAuthorityV2.generate({
   crypto,
   relaySuffix: suffix,
   siteLabel: `smoke-${Date.now().toString(36)}`
@@ -31,11 +32,11 @@ const database = await relay.createNoctwebDatabase(await publisher.createDatabas
   { name: "catalog", readPolicy: "public", writePolicy: "publisher" },
   { name: "carts", readPolicy: "owner", writePolicy: "owner" }
 ]));
-const account = await NoctwebDataAccountAuthorityV1.generate({ crypto, databaseID });
+const account = await NoctwebDataAccountAuthorityV2.generate({ crypto, databaseID });
 
 try {
   const accountReceipt = await relay.registerNoctwebAccount(await account.registrationRequest());
-  const productPayload = await encryptNoctwebDataJSONV1({
+  const productPayload = await encryptNoctwebDataJSONV2({
     crypto,
     key: payloadKey,
     databaseID,
@@ -54,7 +55,7 @@ try {
     collection: "catalog",
     limit: 8
   });
-  const cartPayload = await encryptNoctwebDataJSONV1({
+  const cartPayload = await encryptNoctwebDataJSONV2({
     crypto,
     key: payloadKey,
     databaseID,
@@ -81,26 +82,34 @@ try {
     ownerAccountID: account.accountID,
     expectedRevision: cart.revision
   }));
-  console.log(JSON.stringify({
+  const result = {
     endpoint,
     databaseCreated: database.created,
     accountCreated: accountReceipt.created,
     catalogCount: publicCatalog.records.length,
-    product: await decryptNoctwebDataJSONV1({ crypto, key: payloadKey, record: product }),
-    cart: await decryptNoctwebDataJSONV1({ crypto, key: payloadKey, record: fetchedCart }),
-    productProvenanceVerified: await verifyNoctwebDataRecordProvenanceV1({
+    product: await decryptNoctwebDataJSONV2({ crypto, key: payloadKey, record: product }),
+    cart: await decryptNoctwebDataJSONV2({ crypto, key: payloadKey, record: fetchedCart }),
+    productProvenanceVerified: await verifyNoctwebDataRecordProvenanceV2({
       crypto,
       origin: publisher.origin,
       record: product
     }),
-    cartProvenanceVerified: await verifyNoctwebDataRecordProvenanceV1({
+    cartProvenanceVerified: await verifyNoctwebDataRecordProvenanceV2({
       crypto,
       origin: publisher.origin,
       record: fetchedCart
     }),
     ownerScoped: fetchedCart.ownerAccountID === account.accountID,
     deleteConfirmed: true
-  }, null, 2));
+  };
+  assert.equal(result.productProvenanceVerified, true);
+  assert.equal(result.cartProvenanceVerified, true);
+  assert.equal(result.ownerScoped, true);
+  assert.deepEqual(result.product, { name: "Tea", price: 12 });
+  assert.deepEqual(result.cart, { sku: "tea", quantity: 2 });
+  console.log(JSON.stringify(result, null, 2));
 } finally {
+  payloadKey.fill(0);
+  publisher.destroy();
   account.destroy();
 }

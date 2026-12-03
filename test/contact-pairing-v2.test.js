@@ -6,12 +6,14 @@ import {
   NoctweaveCryptoSuite,
   NoctweaveOQSWasmAdapter,
   WebCryptoPrimitives,
-  createContactPairingInvitationV2,
   decodeContactPairingInvitationV2,
-  encodeContactPairingInvitationV2,
-  prepareContactPairingParticipantV2,
   validatePairwiseRelationshipV2
 } from "../src/index.js";
+import {
+  createContactPairingInvitationV2,
+  encodeContactPairingInvitationV2,
+  prepareContactPairingParticipantV2
+} from "../src/contact-pairing-v2.js";
 import { runContactPairingConformanceV2 } from "../test-support/contact-pairing-conformance.js";
 
 const createdAt = "2026-07-16T12:00:00Z";

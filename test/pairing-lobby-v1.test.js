@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  PairingLobbyHostSessionV1,
-  PairingLobbyRequesterSessionV1,
   PairingLobbyV1Error,
   WebCryptoPrimitives,
   base64,
@@ -10,6 +8,10 @@ import {
   relayRequests,
   verifyPairingLobbyListingV1
 } from "../src/index.js";
+import {
+  PairingLobbyHostSessionV1,
+  PairingLobbyRequesterSessionV1
+} from "../src/pairing-lobby-v1.js";
 
 const at = "2033-05-18T03:33:20Z";
 

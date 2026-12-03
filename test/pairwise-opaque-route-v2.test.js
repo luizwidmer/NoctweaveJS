@@ -6,12 +6,10 @@ import {
   NoctweaveOQSWasmAdapter,
   PairwiseOpaqueRouteV2Error,
   WebCryptoPrimitives,
-  addTestingPairwiseRouteV2,
   advanceLocalOpaqueReceiveRouteV2,
   assertOpaqueRouteSyncContinuityV2,
   base64,
   contactIntroductionV2SignableBytes,
-  createContactIntroductionV2,
   createOpaqueReceiveRouteV2,
   createOpaqueRouteClientCapabilityMaterialV2,
   createOpaqueRouteIdempotencyKeyV2,
@@ -21,18 +19,12 @@ import {
   createOpaqueRouteProofNonceV2,
   createLocalOpaqueReceiveRouteV2,
   createOpaqueSendRouteV2,
-  createPairwiseRouteSetV2,
   derivePairwiseRelationshipIDV2,
   makeOpaqueRouteCreateRequestV2,
   opaqueRouteRecordDigestV2,
-  markPairwiseRouteTestedV2,
   pairwiseRouteSetV2Digest,
   pairwiseRouteSetV2SignableBytes,
-  preparePairwiseDirectV4Identity,
-  promoteProbedPairwiseRouteV2,
   swiftUUID,
-  promotePairwiseRouteV2,
-  revokeDrainedPairwiseRouteV2,
   sealOpaqueRouteBundleV2,
   usablePairwiseRoutesV2,
   validateContactIntroductionV2,
@@ -44,6 +36,16 @@ import {
   verifyPairwiseRouteSetV2,
   verifyPairwiseRouteSetV2Throwing
 } from "../src/index.js";
+import {
+  addTestingPairwiseRouteV2,
+  createContactIntroductionV2,
+  createPairwiseRouteSetV2,
+  markPairwiseRouteTestedV2,
+  promoteProbedPairwiseRouteV2,
+  promotePairwiseRouteV2,
+  revokeDrainedPairwiseRouteV2
+} from "../src/pairwise-opaque-route-v2.js";
+import { preparePairwiseDirectV4Identity } from "../src/crypto/direct-v4.js";
 
 const issuedAt = "2026-07-16T12:00:00Z";
 const routeExpiresAt = "2026-07-16T13:00:00Z";

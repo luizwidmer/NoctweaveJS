@@ -19,6 +19,8 @@ const secureAnchorVersion = 3;
 const transactionVersion = 3;
 const stateRecordVersion = 3;
 const maximumEncryptedRecordBytes = 12 * 1024 * 1024;
+const maximumDirectV5JournalCiphertextBytes = 3 * 512 * 1024;
+const maximumDirectV5MessagingCiphertextBytes = 9 * 512 * 1024;
 const maximumHostRecordBytes = 20 * 1024 * 1024;
 const keychainServicePrefix = "org.noctweave.js-client.relationship-state.v3";
 const applicationVaultStateSchema = "org.noctweave.browser-application-vault-slot.v2";
@@ -694,7 +696,7 @@ function validateEncryptedRecord(record) {
   return "encryptedEnvelope";
 }
 
-function validateEncryptedEnvelope(record) {
+function validateEncryptedEnvelope(record, maximumCiphertextBytes = maximumEncryptedRecordBytes) {
   exact(record, [
     "__noctweaveEncrypted",
     "version",
@@ -708,7 +710,7 @@ function validateEncryptedEnvelope(record) {
   }
   decodeBase64(record.nonce, 12, "encrypted record nonce");
   const ciphertext = decodeBase64(record.ciphertext, null, "encrypted record ciphertext");
-  if (ciphertext.byteLength < 16 || ciphertext.byteLength > maximumEncryptedRecordBytes) {
+  if (ciphertext.byteLength < 16 || ciphertext.byteLength > maximumCiphertextBytes) {
     throw new Error("Encrypted desktop relationship record exceeds its bound.");
   }
 }
@@ -723,6 +725,8 @@ function validateApplicationVaultRecord(record) {
     "encryptedRecord",
     "createdAt",
     "updatedAt",
+    ...(Object.hasOwn(record ?? {}, "directV5BootstrapJournal") ? ["directV5BootstrapJournal"] : []),
+    ...(Object.hasOwn(record ?? {}, "directV5MessagingState") ? ["directV5MessagingState"] : []),
     ...(Object.hasOwn(record ?? {}, "securityKeys") ? ["securityKeys"] : []),
     ...(Object.hasOwn(record ?? {}, "requireSecurityKeyPresence") ? ["requireSecurityKeyPresence"] : []),
     ...(Object.hasOwn(record ?? {}, "hiddenUnlockMethods") ? ["hiddenUnlockMethods"] : [])
@@ -745,6 +749,16 @@ function validateApplicationVaultRecord(record) {
   }
   if (record.status === "burned" && record.securityKeys?.length) {
     throw new Error("Burned desktop application vault retained security key authority.");
+  }
+  if (Object.hasOwn(record, "directV5BootstrapJournal")) {
+    if (record.status === "burned") throw new Error("Burned desktop application vault retained a Direct v5 journal.");
+    validateEncryptedEnvelope(record.directV5BootstrapJournal, maximumDirectV5JournalCiphertextBytes);
+  }
+  if (Object.hasOwn(record, "directV5MessagingState")) {
+    if (!Object.hasOwn(record, "directV5BootstrapJournal")) {
+      throw new Error("Desktop Direct v5 messaging state requires the anchored bootstrap journal.");
+    }
+    validateEncryptedEnvelope(record.directV5MessagingState, maximumDirectV5MessagingCiphertextBytes);
   }
   canonicalUUID(record.vaultScopeID);
   validateCanonicalTimestamp(record.createdAt, "application vault creation time");
@@ -785,7 +799,11 @@ function canonicalApplicationVaultRecord(record) {
     ...(Object.hasOwn(record, "securityKeys") ? { securityKeys: record.securityKeys.map((entry) =>
       Object.fromEntries(Object.keys(entry).sort().map((key) => [key, entry[key]]))) } : {}),
     ...(Object.hasOwn(record, "requireSecurityKeyPresence") ? { requireSecurityKeyPresence: record.requireSecurityKeyPresence } : {}),
-    ...(Object.hasOwn(record, "hiddenUnlockMethods") ? { hiddenUnlockMethods: [...record.hiddenUnlockMethods] } : {})
+    ...(Object.hasOwn(record, "hiddenUnlockMethods") ? { hiddenUnlockMethods: [...record.hiddenUnlockMethods] } : {}),
+    ...(Object.hasOwn(record, "directV5BootstrapJournal")
+      ? { directV5BootstrapJournal: canonicalEncryptedEnvelope(record.directV5BootstrapJournal) } : {}),
+    ...(Object.hasOwn(record, "directV5MessagingState")
+      ? { directV5MessagingState: canonicalEncryptedEnvelope(record.directV5MessagingState) } : {})
   };
 }
 

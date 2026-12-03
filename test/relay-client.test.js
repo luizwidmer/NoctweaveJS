@@ -206,7 +206,7 @@ test("relay info responses require the exact bounded recursive current shape", (
     /Relay endpoint.*current protocol fields/
   );
 
-  const directorySigningPublicKey = base64(new Uint8Array(1_952).fill(0x5a));
+  const directorySigningPublicKey = base64(new Uint8Array(2_592).fill(0x5a));
   assert.equal(
     validate({ ...current, federationDirectoryPublicKey: directorySigningPublicKey })
       .relayInfo.federationDirectoryPublicKey,
@@ -219,7 +219,7 @@ test("relay info responses require the exact bounded recursive current shape", (
     }).relayInfo.federationCoordinatorEndpoints,
     [{ ...endpoint, directorySigningPublicKey }]
   );
-  const shortDirectorySigningPublicKey = base64(new Uint8Array(1_951).fill(0x5a));
+  const shortDirectorySigningPublicKey = base64(new Uint8Array(1_952).fill(0x5a));
   assert.throws(
     () => validate({ ...current, federationDirectoryPublicKey: shortDirectorySigningPublicKey }),
     /invalid encoding or length/
@@ -261,6 +261,19 @@ test("relay info responses require the exact bounded recursive current shape", (
     }),
     /signature algorithm is invalid/
   );
+  for (const [claim, error] of [
+    [{ version: 1 }, /identity version is invalid/],
+    [{ relayID: "nwr1" + "a".repeat(64) }, /identity ID is invalid/],
+    [{ signingPublicKey: base64(new Uint8Array(1_952)) }, /identity public key/],
+    [{ hostSigningPublicKey: base64(new Uint8Array(32)) }, /host signing public key/],
+    [{ hostSigningPublicKey: relayIdentity.claim.signingPublicKey }, /must differ/],
+    [{ capabilityDigest: base64(new Uint8Array(32)) }, /capability digest/]
+  ]) {
+    assert.throws(() => validate({
+      ...current,
+      relayIdentity: { ...relayIdentity, claim: { ...relayIdentity.claim, ...claim } }
+    }), error);
+  }
 });
 
 test("attachment success chunks are exact, bounded, and request-correlated", () => {
@@ -464,7 +477,7 @@ test("federation v1 builders and responses are exact, bounded, and identity-free
     expiresAt: "2026-07-18T12:05:00Z"
   };
   const snapshot = {
-    version: 1,
+    version: 2,
     mode: "solo",
     federationName: null,
     issuedAt: "2026-07-18T12:00:00Z",
@@ -480,6 +493,21 @@ test("federation v1 builders and responses are exact, bounded, and identity-free
       listing
     ),
     { nodes: [node], snapshot }
+  );
+  const signedSnapshot = {
+    ...snapshot,
+    signatureAlgorithm: "ML-DSA-87",
+    signature: base64(new Uint8Array(4_627).fill(0x55))
+  };
+  assert.deepEqual(
+    validateRelayResponseEnvelopeV2(relaySuccess(listing, { nodes: [node], snapshot: signedSnapshot }), listing),
+    { nodes: [node], snapshot: signedSnapshot }
+  );
+  assert.throws(
+    () => validateRelayResponseEnvelopeV2(relaySuccess(listing, {
+      nodes: [node], snapshot: { ...signedSnapshot, version: 1 }
+    }), listing),
+    /snapshot version or mode is invalid/
   );
   assert.throws(
     () => validateRelayResponseEnvelopeV2(relaySuccess(listing, {
@@ -876,6 +904,10 @@ test("relay request surface rejects operations outside the current protocol befo
     "listPairingLobbyV1",
     "uploadAttachment",
     "fetchAttachment",
+    "createMediaBlob",
+    "uploadMediaBlob",
+    "fetchMediaBlob",
+    "releaseMediaBlob",
     "registerFederationNode",
     "listFederationNodes",
     "putNetHostObject",
@@ -889,6 +921,142 @@ test("relay request surface rejects operations outside the current protocol befo
     "listNoctwebRecords",
     "deleteNoctwebRecord"
   ]);
+});
+
+test("media blob operations use the native wire shape and relay authentication", async () => {
+  const blobID = "cbed77da-81d1-4d60-b4d3-bbd622df6ac2";
+  const blobCapability = base64(new Uint8Array(32).fill(9));
+  const authority = { blobID, blobCapability };
+  const upload = {
+    ...authority,
+    chunkIndex: 1,
+    payload: base64(new Uint8Array(512 * 1_024).fill(255)),
+    idempotencyKey: base64(new Uint8Array(32).fill(22))
+  };
+  const expiresAt = swiftISODate(new Date(Date.now() + 86_400_000));
+  const created = { blobID: blobID.toUpperCase(), blobCapability, chunkCount: 2, expiresAt };
+  const chunk = { blobID: created.blobID, chunkIndex: upload.chunkIndex, payload: upload.payload };
+  const written = [];
+  const bodies = { create: { blob: created }, upload: { chunk }, fetch: { chunk }, release: {} };
+  const client = new NoctweaveRelayClient("https://relay.example", {
+    authToken: "relay-secret",
+    fetch: async (url, init) => {
+      assert.equal(url, "https://relay.example/relay");
+      const request = JSON.parse(init.body);
+      assert.equal(request.module, "nw.media-blobs");
+      assert.equal(request.version, 1);
+      assert.equal(request.authToken, "relay-secret");
+      written.push([request.method, request.body]);
+      return jsonResponse(relaySuccess(request, bodies[request.method]));
+    }
+  });
+
+  const locator = { ...authority, chunkIndex: upload.chunkIndex };
+  assert.deepEqual(await client.createMediaBlob({ ...authority, chunkCount: 2 }), created);
+  assert.deepEqual(await client.uploadMediaBlob(upload), chunk);
+  assert.deepEqual(await client.fetchMediaBlob(locator), chunk);
+  assert.equal(await client.releaseMediaBlob(authority), undefined);
+  assert.deepEqual(written, [
+    ["create", { request: { ...authority, chunkCount: 2, ttlSeconds: 86_400 } }],
+    ["upload", { request: upload }],
+    ["fetch", { request: locator }],
+    ["release", { request: authority }]
+  ]);
+});
+
+test("media blobs are advertised separately from legacy attachments", () => {
+  const relayInfo = relayInfoFixture();
+  relayInfo.protocolCapabilities = { architectureVersion: 2, modules: [
+    { module: "nw.blobs", versions: [1], status: "provisional", limits: {} },
+    { module: "nw.core", versions: [2], status: "provisional", limits: {} },
+    { module: "nw.media-blobs", versions: [1], status: "provisional", limits: {
+      maxChunkBytes: 524_288, maxChunks: 256, maxBlobBytes: 33_554_432, maxBlobs: 4_096,
+      minRetentionSeconds: 60, maxRetentionSeconds: 604_800, requiresCapability: 1
+    } }
+  ] };
+  const request = relayRequests.info();
+  const result = validateRelayResponseEnvelopeV2(relaySuccess(request, { relayInfo }), request);
+  assert.deepEqual(result.relayInfo.protocolCapabilities, relayInfo.protocolCapabilities);
+});
+
+test("media blob request validators require bounded fields and canonical authority", () => {
+  const authority = {
+    blobID: "cbed77da-81d1-4d60-b4d3-bbd622df6ac2",
+    blobCapability: base64(new Uint8Array(32).fill(9))
+  };
+  for (const count of [0, 257, 1.5]) {
+    assert.throws(() => relayRequests.createMediaBlob({ ...authority, chunkCount: count }), /chunk count/);
+  }
+  for (const ttlSeconds of [null, 59, 604_801]) {
+    assert.throws(() => relayRequests.createMediaBlob({ ...authority, chunkCount: 1, ttlSeconds }), /TTL/);
+  }
+  for (const ttlSeconds of [60, 604_800]) {
+    assert.equal(relayRequests.createMediaBlob({ ...authority, chunkCount: 256, ttlSeconds })
+      .body.request.ttlSeconds, ttlSeconds);
+  }
+  for (const blobCapability of ["", base64(new Uint8Array(32)), authority.blobCapability.slice(0, -1)]) {
+    assert.throws(() => relayRequests.releaseMediaBlob({ ...authority, blobCapability }), /capability/);
+  }
+  assert.throws(() => relayRequests.releaseMediaBlob({ ...authority, blobID: "invalid" }), /blob ID/);
+  assert.throws(() => relayRequests.releaseMediaBlob({ ...authority, payload: "AQ==" }), /exactly/);
+  assert.throws(() => relayRequests.fetchMediaBlob({ ...authority, chunkIndex: 256 }), /chunk index/);
+  const upload = { ...authority, chunkIndex: 255, idempotencyKey: authority.blobCapability };
+  for (const payload of ["", "AQ", base64(new Uint8Array(512 * 1_024 + 1))]) {
+    assert.throws(() => relayRequests.uploadMediaBlob({ ...upload, payload }), /payload/);
+  }
+  assert.throws(
+    () => relayRequests.uploadMediaBlob({ ...upload, payload: "AQ==", idempotencyKey: "AQ==" }),
+    /idempotency key/
+  );
+});
+
+test("media blob responses reject substituted data and invalid expiry", () => {
+  const authority = {
+    blobID: "cbed77da-81d1-4d60-b4d3-bbd622df6ac2",
+    blobCapability: base64(new Uint8Array(32).fill(9))
+  };
+  const wrongID = "0bed77da-81d1-4d60-b4d3-bbd622df6ac2";
+  const create = relayRequests.createMediaBlob({ ...authority, chunkCount: 2, ttlSeconds: 120 });
+  // A retry may legitimately return less remaining time than the minimum create TTL.
+  const blob = { ...authority, chunkCount: 2, expiresAt: swiftISODate(new Date(Date.now() + 45_000)) };
+  const validate = (request, body) => validateRelayResponseEnvelopeV2(relaySuccess(request, body), request);
+  assert.deepEqual(validate(create, { blob }), { blob });
+  for (const different of [{ blobID: wrongID }, { blobCapability: "AQ==" }, { chunkCount: 3 }]) {
+    assert.throws(() => validate(create, { blob: { ...blob, ...different } }), /does not match/);
+  }
+  for (const expiresAt of [
+    "2026-02-30T00:00:00Z",
+    blob.expiresAt.replace(/Z$/u, ".000Z"),
+    swiftISODate(new Date(Date.now() - 1_000)),
+    swiftISODate(new Date(Date.now() + 180_000))
+  ]) {
+    assert.throws(() => validate(create, { blob: { ...blob, expiresAt } }), /expiry/);
+  }
+  const chunk = { blobID: authority.blobID, chunkIndex: 1, payload: "AQ==" };
+  const locator = { ...authority, chunkIndex: 1 };
+  const upload = relayRequests.uploadMediaBlob({ ...locator, payload: chunk.payload, idempotencyKey: authority.blobCapability });
+  const fetch = relayRequests.fetchMediaBlob(locator);
+  for (const request of [upload, fetch]) {
+    assert.throws(() => validate(request, { chunk: { ...chunk, blobID: wrongID } }), /does not match/);
+    assert.throws(() => validate(request, { chunk: { ...chunk, chunkIndex: 0 } }), /does not match/);
+  }
+  assert.throws(() => validate(upload, { chunk: { ...chunk, payload: "Ag==" } }), /does not match/);
+  assert.throws(() => validate(fetch, { chunk: { ...chunk, payload: "AR==" } }), /payload/);
+  assert.throws(() => validate(relayRequests.releaseMediaBlob(authority), { chunk }), /exactly/);
+});
+
+test("media blob transport rejects remote plaintext before sending capability material", async () => {
+  const authority = {
+    blobID: "cbed77da-81d1-4d60-b4d3-bbd622df6ac2",
+    blobCapability: base64(new Uint8Array(32).fill(9))
+  };
+  const fetch = async () => assert.fail("Remote plaintext request must not be sent");
+  const remote = new NoctweaveRelayClient("http://relay.example", { fetch });
+  await assert.rejects(() => remote.send(relayRequests.releaseMediaBlob(authority)), /requires TLS/);
+  const local = new NoctweaveRelayClient("http://[::1]:9340", {
+    fetch: async (_url, init) => jsonResponse(relaySuccess(JSON.parse(init.body), {}))
+  });
+  await local.releaseMediaBlob(authority);
 });
 
 test("attachment upload requires an exact bounded encrypted payload", () => {
@@ -1235,22 +1403,22 @@ function relayInfoFixture() {
 function relayIdentityFixture(endpoint) {
   return {
     claim: {
-      version: 1,
-      relayID: `nwr1${"a".repeat(64)}`,
-      signingPublicKey: base64(new Uint8Array(1_952).fill(0x51)),
+      version: 2,
+      relayID: `nwr2${"a".repeat(96)}`,
+      signingPublicKey: base64(new Uint8Array(2_592).fill(0x51)),
       sequence: 1,
       relayKind: "standard",
       federationMode: "solo",
       federationName: null,
       advertisedEndpoints: [endpoint],
       noctwebSuffix: ".audit",
-      hostSigningPublicKey: base64(new Uint8Array(32).fill(0x52)),
-      capabilityDigest: base64(new Uint8Array(32).fill(0x53)),
+      hostSigningPublicKey: base64(new Uint8Array(2_592).fill(0x52)),
+      capabilityDigest: base64(new Uint8Array(48).fill(0x53)),
       issuedAt: "2026-07-18T12:00:00Z",
       expiresAt: "2026-07-19T12:00:00Z"
     },
-    signatureAlgorithm: "ML-DSA-65",
-    signature: base64(new Uint8Array(3_309).fill(0x54))
+    signatureAlgorithm: "ML-DSA-87",
+    signature: base64(new Uint8Array(4_627).fill(0x54))
   };
 }
 

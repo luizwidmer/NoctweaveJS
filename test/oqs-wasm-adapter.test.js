@@ -45,6 +45,14 @@ test("oqs wasm adapter self test clears temporary heap allocations", () => {
   assertAllocatedRangesWereZeroed(module);
 });
 
+test("explicit oqs wasm factory rejects missing and unknown selections before loading", async () => {
+  const factory = () => assert.fail("invalid profile must be rejected before loading WASM");
+  const error = /Unsupported liboqs WASM profile/;
+  await assert.rejects(NoctweaveOQSWasmAdapter.fromFactoryForProfile(factory), error);
+  await assert.rejects(NoctweaveOQSWasmAdapter.fromFactoryForProfile(factory, undefined), error);
+  await assert.rejects(NoctweaveOQSWasmAdapter.fromFactoryForProfile(factory, "unknown"), error);
+});
+
 test("oqs wasm adapter rejects substituted profiles and failed allocations", () => {
   const substituted = structuredClone(fixture);
   substituted.kem.algorithm = "ML-KEM-512";

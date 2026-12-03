@@ -5,36 +5,48 @@ import {
   NoctweaveCryptoSuite,
   NoctweaveOQSWasmAdapter,
   NoctweaveRelayClient,
-  NoctwebDataAccountAuthorityV1,
-  NoctwebDataPageCapabilityV1,
-  NoctwebDataPublisherAuthorityV1,
+  NoctwebDataAccountAuthorityV2,
+  NoctwebDataPageCapabilityV2,
+  NoctwebDataPublisherAuthorityV2,
   WebCryptoPrimitives,
   base64,
   decodeNoctwebDataJSON,
-  decryptNoctwebDataJSONV1,
-  encryptNoctwebDataJSONV1,
+  decryptNoctwebDataJSONV2,
+  encryptNoctwebDataJSONV2,
   noctwebDataAccountID,
   noctwebDataDatabaseID,
+  noctwebDataEncryptedPayloadAADV2,
   noctwebDataPublisherID,
-  noctwebDataTranscriptsV1,
+  noctwebDataTranscriptsV2,
   relayRequests,
-  validateNoctwebDataRecordListV1,
-  validateNoctwebDataRecordPutRequestV1,
-  verifyNoctwebDataRecordProvenanceV1
+  validateNoctwebDataEncryptedPayloadBytesV2,
+  validateNoctwebDataRecordListV2,
+  validateNoctwebDataRecordPutRequestV2,
+  validateRelayRequestEnvelopeV2,
+  verifyNoctwebDataRecordProvenanceV2
 } from "../src/index.js";
 
 const wasmModulePath = new URL("../wasm/dist/noctweave_oqs.js", import.meta.url);
+let siteCrypto;
+async function siteDataCrypto() {
+  if (!siteCrypto) {
+    const { default: factory } = await import(wasmModulePath);
+    const pqc = await NoctweaveOQSWasmAdapter.fromFactoryForProfile(factory, "ML-KEM-1024/ML-DSA-87");
+    siteCrypto = new NoctweaveCryptoSuite({ pqc });
+  }
+  return siteCrypto;
+}
 
 test("Swift and JavaScript derive the same origin and account identifiers", async () => {
   const primitives = new WebCryptoPrimitives();
-  const publisherKey = Uint8Array.from({ length: 32 }, (_, index) => index);
+  const publisherKey = Uint8Array.from({ length: 2_592 }, (_, index) => index);
   const publisherID = await noctwebDataPublisherID(primitives, publisherKey);
   assert.equal(
     publisherID,
-    "nwpub1_95a0e7e50deed5ca358e0f56637306094399af16c8d8c127a0f4dd742d372db5"
+    "nwpub2_c1fa15518b0ab9c7b12eb5d107aa363478d24dee1e0848ac00f99b3bccc545c390f94010e87e6ed6a10e0217c42e4402"
   );
   const origin = {
-    version: 1,
+    version: 2,
     relaySuffix: ".vector",
     siteLabel: "shop",
     publisherID,
@@ -43,30 +55,52 @@ test("Swift and JavaScript derive the same origin and account identifiers", asyn
   const databaseID = await noctwebDataDatabaseID(primitives, origin);
   assert.equal(
     databaseID,
-    "nwdb1_ffb36f4bf6d9b191831320522c1ccf8a0fc6d74d225bf847b638cf377f8cad4c"
+    "nwdb2_1302e3162320d5bbd5d17a360b83123510a30afacabd2ddc190999b4fa26bdfb900c529cd8cfbdcac9a6ee611f4347f7"
   );
   const accountKey = Uint8Array.from(
-    { length: 1_952 },
+    { length: 2_592 },
     (_, index) => (index * 17 + 3) % 256
   );
+  const accountID = await noctwebDataAccountID(primitives, databaseID, accountKey);
+  assert.equal(accountID, "nwa2_6eade6da27ad80c8b7fa5871405daab339ad2c25e8b1b096744d1b56015885ced41f9cb5bc6f468ee3c0385d9c8d6959");
+
+  const coordinates = { databaseID, collection: "cart", recordID: "tea", ownerAccountID: accountID, revision: 1 };
+  const encrypted = validateNoctwebDataEncryptedPayloadBytesV2(await encryptNoctwebDataJSONV2({
+    ...coordinates,
+    crypto: primitives,
+    key: new Uint8Array(32).fill(7),
+    value: { quantity: 1 }
+  }));
+  assert.equal(encrypted.keyID, "lKQiCErA0taHHJadstYD1X1AcFtYxehHVHhunD8pdNHHGDqBRL1RA/0eqz6BA7iZ");
+  const aad = noctwebDataEncryptedPayloadAADV2({ ...coordinates, keyID: Buffer.from(encrypted.keyID, "base64") });
   assert.equal(
-    await noctwebDataAccountID(primitives, databaseID, accountKey),
-    "nwa1_8910a1946435943581132c38d336d1de871f28e0e20b22fccb3eff58c38b8d6d"
+    Buffer.from(await primitives.sha384(aad)).toString("hex"),
+    "dfef94cb9ab5e1b73cf71297b1226f84ec67148450e36110c286d3b30f496c3d505a03f30550e4fcec99584db4223b11"
   );
 });
 
 test("publisher authority creates an isolated database and drives bounded relay CRUD", async () => {
-  const publisher = await NoctwebDataPublisherAuthorityV1.generate({
+  const publisher = await NoctwebDataPublisherAuthorityV2.generate({
+    crypto: await siteDataCrypto(),
     relaySuffix: ".market",
     siteLabel: "tea"
   });
   const databaseID = await publisher.databaseID();
-  const primitives = new WebCryptoPrimitives();
+  const primitives = await siteDataCrypto();
   const payloadKey = primitives.randomBytes(32);
   const create = await publisher.createDatabaseRequest([
     { name: "carts", readPolicy: "owner", writePolicy: "owner" },
     { name: "products", readPolicy: "public", writePolicy: "publisher" }
   ]);
+  assert.equal(primitives.verify(
+    noctwebDataTranscriptsV2.createDatabase(create),
+    Buffer.from(create.signature, "base64"),
+    Buffer.from(create.origin.publisherSigningPublicKey, "base64")
+  ), true);
+  assert.throws(() => validateRelayRequestEnvelopeV2({
+    ...relayRequests.createNoctwebDatabase(create),
+    version: 1
+  }), /Relay module, version, or method is unsupported/u);
   const calls = [];
   let record;
   const client = new NoctweaveRelayClient("https://relay.example", {
@@ -74,6 +108,7 @@ test("publisher authority creates an isolated database and drives bounded relay 
       const request = JSON.parse(init.body);
       calls.push(request);
       assert.equal(request.module, "nw.noctweb-data");
+      assert.equal(request.version, 2);
       assert.deepEqual(Object.keys(request.body), ["request"]);
       switch (request.method) {
       case "create":
@@ -116,7 +151,7 @@ test("publisher authority creates an isolated database and drives bounded relay 
   });
 
   assert.deepEqual(await client.createNoctwebDatabase(create), { databaseID, created: true });
-  const payload = await encryptNoctwebDataJSONV1({
+  const payload = await encryptNoctwebDataJSONV2({
     crypto: primitives,
     key: payloadKey,
     databaseID,
@@ -129,12 +164,12 @@ test("publisher authority creates an isolated database and drives bounded relay 
     collection: "products", recordID: "green-tea", payload, expectedRevision: 0
   });
   const stored = await client.putNoctwebRecord(put);
-  assert.equal(await verifyNoctwebDataRecordProvenanceV1({
+  assert.equal(await verifyNoctwebDataRecordProvenanceV2({
     crypto: primitives,
     origin: publisher.origin,
     record: stored
   }), true);
-  assert.deepEqual(await decryptNoctwebDataJSONV1({ crypto: primitives, key: payloadKey, record: stored }), {
+  assert.deepEqual(await decryptNoctwebDataJSONV2({ crypto: primitives, key: payloadKey, record: stored }), {
     name: "Green Tea",
     price: 12
   });
@@ -147,7 +182,7 @@ test("publisher authority creates an isolated database and drives bounded relay 
     limit: 8
   }))).records.length, 1);
   assert.throws(
-    () => validateNoctwebDataRecordListV1({ records: [stored, stored] }),
+    () => validateNoctwebDataRecordListV2({ records: [stored, stored] }),
     /strictly ordered/u
   );
   assert.equal((await client.deleteNoctwebRecord(await publisher.deleteRequest({
@@ -159,8 +194,41 @@ test("publisher authority creates an isolated database and drives bounded relay 
   assert.ok(calls.every(({ authToken }) => authToken === "0123456789ab"));
 });
 
+test("the legacy signing and encrypted payload profiles cannot enter v2", async () => {
+  const { default: factory } = await import(wasmModulePath);
+  const pqc = await NoctweaveOQSWasmAdapter.fromFactory(factory);
+  const legacy = new NoctweaveCryptoSuite({ pqc });
+  const databaseID = `nwdb2_${"ab".repeat(48)}`;
+  await assert.rejects(NoctwebDataPublisherAuthorityV2.generate({
+    crypto: legacy, relaySuffix: ".market", siteLabel: "tea"
+  }), /ML-DSA-87/u);
+  await assert.rejects(NoctwebDataAccountAuthorityV2.generate({
+    crypto: legacy, databaseID
+  }), /ML-DSA-87/u);
+  const payload = await encryptNoctwebDataJSONV2({
+    crypto: new WebCryptoPrimitives(),
+    key: new Uint8Array(32).fill(7),
+    databaseID,
+    collection: "cart",
+    recordID: "tea",
+    revision: 1,
+    value: { quantity: 1 }
+  });
+  for (const mutate of [
+    (envelope) => { envelope.version = 1; },
+    (envelope) => { envelope.keyID = base64(new Uint8Array(32)); }
+  ]) {
+    const envelope = JSON.parse(Buffer.from(payload));
+    mutate(envelope);
+    assert.throws(() => validateNoctwebDataEncryptedPayloadBytesV2(
+      Buffer.from(JSON.stringify(envelope))
+    ));
+  }
+});
+
 test("relay client rejects a structurally valid but request-substituted database receipt", async () => {
-  const publisher = await NoctwebDataPublisherAuthorityV1.generate({
+  const publisher = await NoctwebDataPublisherAuthorityV2.generate({
+    crypto: await siteDataCrypto(),
     relaySuffix: ".binding",
     siteLabel: "site"
   });
@@ -172,7 +240,7 @@ test("relay client rejects a structurally valid but request-substituted database
     fetch: async (_url, init) => {
       const request = JSON.parse(init.body);
       return response(relaySuccess(request, {
-        database: { databaseID: `nwdb1_${"00".repeat(32)}`, created: true }
+        database: { databaseID: `nwdb2_${"00".repeat(48)}`, created: true }
       }));
     }
   });
@@ -182,20 +250,20 @@ test("relay client rejects a structurally valid but request-substituted database
   );
 });
 
-test("account authority uses a fresh per-database ML-DSA-65 key and signs owner records", {
+test("account authority uses a fresh per-database ML-DSA-87 key and signs owner records", {
   skip: !existsSync(wasmModulePath)
 }, async () => {
   const oqsFactory = (await import(wasmModulePath)).default;
-  const adapter = await NoctweaveOQSWasmAdapter.fromFactory(oqsFactory);
+  const adapter = await NoctweaveOQSWasmAdapter.fromFactoryForProfile(oqsFactory, "ML-KEM-1024/ML-DSA-87");
   const crypto = new NoctweaveCryptoSuite({ pqc: adapter, webcrypto: new WebCryptoPrimitives() });
-  const databaseID = `nwdb1_${"ab".repeat(32)}`;
-  const account = await NoctwebDataAccountAuthorityV1.generate({ crypto, databaseID });
+  const databaseID = `nwdb2_${"ab".repeat(48)}`;
+  const account = await NoctwebDataAccountAuthorityV2.generate({ crypto, databaseID });
   try {
-    assert.match(account.accountID, /^nwa1_[0-9a-f]{64}$/u);
+    assert.match(account.accountID, /^nwa2_[0-9a-f]{96}$/u);
     const registration = await account.registrationRequest();
     assert.equal(
       adapter.verify(
-        noctwebDataTranscriptsV1.registerAccount(registration),
+        noctwebDataTranscriptsV2.registerAccount(registration),
         Buffer.from(registration.signature, "base64"),
         Buffer.from(registration.accountSigningPublicKey, "base64")
       ),
@@ -207,7 +275,7 @@ test("account authority uses a fresh per-database ML-DSA-65 key and signs owner 
     );
 
     const payloadKey = crypto.randomBytes(32);
-    const encryptedPayload = await encryptNoctwebDataJSONV1({
+    const encryptedPayload = await encryptNoctwebDataJSONV2({
       crypto,
       key: payloadKey,
       databaseID,
@@ -225,7 +293,7 @@ test("account authority uses a fresh per-database ML-DSA-65 key and signs owner 
     });
     assert.equal(
       adapter.verify(
-        noctwebDataTranscriptsV1.putRecord(put),
+        noctwebDataTranscriptsV2.putRecord(put),
         Buffer.from(put.authorization.signature, "base64"),
         account.publicKey
       ),
@@ -238,18 +306,19 @@ test("account authority uses a fresh per-database ML-DSA-65 key and signs owner 
     );
   } finally {
     account.destroy();
-    assert.ok(account.secretKey.every((octet) => octet === 0));
+    assert.throws(() => account.exportKeypair(), /destroyed/u);
   }
 });
 
 test("site data validation rejects oversized, malformed, and unknown record fields", async () => {
-  const publisher = await NoctwebDataPublisherAuthorityV1.generate({
+  const publisher = await NoctwebDataPublisherAuthorityV2.generate({
+    crypto: await siteDataCrypto(),
     relaySuffix: ".bounds",
     siteLabel: "site"
   });
   const primitives = new WebCryptoPrimitives();
   const databaseID = await publisher.databaseID();
-  const payload = await encryptNoctwebDataJSONV1({
+  const payload = await encryptNoctwebDataJSONV2({
     crypto: primitives,
     key: primitives.randomBytes(32),
     databaseID,
@@ -263,20 +332,20 @@ test("site data validation rejects oversized, malformed, and unknown record fiel
     recordID: "one",
     payload
   });
-  assert.equal(validateNoctwebDataRecordPutRequestV1(valid), valid);
+  assert.equal(validateNoctwebDataRecordPutRequestV2(valid), valid);
   assert.throws(
-    () => validateNoctwebDataRecordPutRequestV1({ ...valid, unexpected: true }),
+    () => validateNoctwebDataRecordPutRequestV2({ ...valid, unexpected: true }),
     /current protocol fields/u
   );
   assert.throws(
-    () => validateNoctwebDataRecordPutRequestV1({
+    () => validateNoctwebDataRecordPutRequestV2({
       ...valid,
       payload: base64(new TextEncoder().encode('{"plaintext":true}'))
     }),
     /encrypted payload/u
   );
   assert.throws(
-    () => validateNoctwebDataRecordPutRequestV1({
+    () => validateNoctwebDataRecordPutRequestV2({
       ...valid,
       payload: base64(new Uint8Array(64 * 1_024 + 1))
     }),
@@ -292,15 +361,15 @@ test("page capability exposes only origin-bound JSON operations", {
   skip: !existsSync(wasmModulePath)
 }, async () => {
   const oqsFactory = (await import(wasmModulePath)).default;
-  const adapter = await NoctweaveOQSWasmAdapter.fromFactory(oqsFactory);
+  const adapter = await NoctweaveOQSWasmAdapter.fromFactoryForProfile(oqsFactory, "ML-KEM-1024/ML-DSA-87");
   const crypto = new NoctweaveCryptoSuite({ pqc: adapter, webcrypto: new WebCryptoPrimitives() });
-  const publisher = await NoctwebDataPublisherAuthorityV1.generate({
+  const publisher = await NoctwebDataPublisherAuthorityV2.generate({
     crypto,
     relaySuffix: ".pages",
     siteLabel: "store"
   });
   const databaseID = await publisher.databaseID();
-  const account = await NoctwebDataAccountAuthorityV1.generate({ crypto, databaseID });
+  const account = await NoctwebDataAccountAuthorityV2.generate({ crypto, databaseID });
   const payloadKey = crypto.randomBytes(32);
   let current;
   let lastGetRequest;
@@ -340,7 +409,7 @@ test("page capability exposes only origin-bound JSON operations", {
     }
   };
   try {
-    const capability = await NoctwebDataPageCapabilityV1.create({
+    const capability = await NoctwebDataPageCapabilityV2.create({
       relay,
       account,
       origin: publisher.origin,
@@ -361,7 +430,7 @@ test("page capability exposes only origin-bound JSON operations", {
     assert.equal(lastListRequest.ownerAccountID, account.accountID);
     assert.equal((await capability.delete("carts", "active", { expectedRevision: 1 })).deletedRevision, 1);
 
-    const targetedPayload = await encryptNoctwebDataJSONV1({
+    const targetedPayload = await encryptNoctwebDataJSONV2({
       crypto,
       key: payloadKey,
       databaseID,
@@ -422,8 +491,8 @@ test("page capability exposes only origin-bound JSON operations", {
 });
 
 test("record provenance rejects an origin publisher ID not derived from its key", async () => {
-  const primitives = new WebCryptoPrimitives();
-  const publisher = await NoctwebDataPublisherAuthorityV1.generate({
+  const primitives = await siteDataCrypto();
+  const publisher = await NoctwebDataPublisherAuthorityV2.generate({
     crypto: primitives,
     relaySuffix: ".origin-binding",
     siteLabel: "site"
@@ -433,7 +502,7 @@ test("record provenance rejects an origin publisher ID not derived from its key"
     databaseID,
     collection: "items",
     recordID: "one",
-    payload: await encryptNoctwebDataJSONV1({
+    payload: await encryptNoctwebDataJSONV2({
       crypto: primitives,
       key: new Uint8Array(32).fill(7),
       databaseID,
@@ -453,11 +522,11 @@ test("record provenance rejects an origin publisher ID not derived from its key"
     updatedAt: "2026-08-13T10:00:00Z",
     provenance: provenanceFor(request, publisher.origin.publisherSigningPublicKey)
   };
-  assert.equal(await verifyNoctwebDataRecordProvenanceV1({
+  assert.equal(await verifyNoctwebDataRecordProvenanceV2({
     crypto: primitives,
     origin: {
       ...publisher.origin,
-      publisherID: `nwpub1_${"00".repeat(32)}`
+      publisherID: `nwpub2_${"00".repeat(48)}`
     },
     record
   }), false);

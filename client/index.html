@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-direct-release="v5-g2-only">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -98,16 +98,66 @@
 
       <div class="nativeViewStack">
         <section class="clientView conversationView" id="chatsView" data-client-view="chats">
-          <div class="messagingPanel nativeConversation">
+          <section id="directV5Messaging" class="panel" aria-labelledby="directV5MessagingTitle" hidden>
+            <h2 id="directV5MessagingTitle">Direct v5 chats</h2>
+            <label for="directV5Relationships">Relationship</label>
+            <select id="directV5Relationships" disabled></select>
+            <div class="buttonRow">
+              <button id="directV5Sync" class="subtle" type="button" disabled>Sync inbox and renew route</button>
+              <button id="directV5RetrySend" class="subtle" type="button" disabled>Retry outbox</button>
+            </div>
+            <h3>Received messages</h3>
+            <div id="directV5Messages" class="directV5Messages" aria-live="polite"></div>
+            <label for="directV5Text">Message</label>
+            <textarea id="directV5Text" rows="2" maxlength="16384" autocomplete="off" disabled></textarea>
+            <button id="directV5Send" type="button" disabled>Send</button>
+            <div class="buttonRow">
+              <label class="attachmentFileControl" for="directV5AttachmentFile">Choose file<input id="directV5AttachmentFile" type="file" aria-describedby="directV5AttachmentLimit" disabled></label>
+              <button id="directV5SendAttachment" type="button" disabled>Send attachment</button>
+              <button id="directV5RetryAttachment" class="subtle" type="button" hidden disabled>Retry upload</button>
+              <button id="directV5CancelAttachment" class="subtle" type="button" hidden disabled>Discard upload</button>
+            </div>
+            <p id="directV5AttachmentLimit" class="fieldHint">Maximum 2 MiB per attachment.</p>
+            <p id="directV5AttachmentProgress" class="fieldHint" aria-live="polite" hidden></p>
+            <p id="directV5DeliveryStatus" class="info" role="status"></p>
+            <details id="directV5Recovery" hidden>
+              <summary>Recover delivery routes</summary>
+              <label for="directV5RecoveryInvitation">Private recovery invitation</label>
+              <textarea id="directV5RecoveryInvitation" rows="2" maxlength="10924" autocomplete="off" spellcheck="false"></textarea>
+              <div class="buttonRow">
+                <button id="directV5CreateRecovery" class="subtle" type="button" disabled>Create invitation</button>
+                <button id="directV5ExportRecoveryInvitation" class="subtle" type="button" disabled>Re-export invitation</button>
+                <button id="directV5AcceptRecovery" class="subtle" type="button" disabled>Accept invitation</button>
+                <button id="directV5ResumeRecovery" class="subtle" type="button" disabled>Resume recovery</button>
+              </div>
+              <label for="directV5RecoveryContinuation">Private continuation package</label>
+              <textarea id="directV5RecoveryContinuation" rows="2" maxlength="43692" autocomplete="off" spellcheck="false"></textarea>
+              <div class="buttonRow">
+                <button id="directV5ExportContinuation" class="subtle" type="button" disabled>Export package</button>
+                <button id="directV5ExportPreviousContinuation" class="subtle" type="button" disabled>Export previous package</button>
+                <button id="directV5AcceptContinuation" class="subtle" type="button" disabled>Accept package</button>
+              </div>
+              <label for="directV5RecoveryAbandonment">Private abandonment proof</label>
+              <textarea id="directV5RecoveryAbandonment" rows="2" maxlength="10924" autocomplete="off" spellcheck="false"></textarea>
+              <div class="buttonRow">
+                <button id="directV5AbandonRecovery" class="subtle" type="button" disabled>Abandon expired attempt</button>
+                <button id="directV5ExportAbandonment" class="subtle" type="button" disabled>Re-export proof</button>
+                <button id="directV5AcceptAbandonment" class="subtle" type="button" disabled>Accept proof</button>
+              </div>
+              <p class="fieldHint">If you never accepted the expired invitation, paste it in the invitation field before creating the proof.</p>
+              <p id="directV5RecoveryStatus" class="info" role="status"></p>
+            </details>
+          </section>
+          <div class="messagingPanel nativeConversation" id="directV4Archive">
           <div class="messageHeader">
             <div class="conversationTitle">
-              <div><p class="eyebrow">Conversation</p><h3 id="selectedRelationshipName">No relationship selected</h3></div>
+              <div><p class="eyebrow">Direct v4 archive</p><h3 id="selectedRelationshipName">No relationship selected</h3></div>
               <button id="chooseChat" class="subtle" type="button" aria-haspopup="dialog" aria-controls="chatChooser" hidden>Switch chat</button>
             </div>
-            <div class="buttonRow"><button id="syncMessages" class="subtle" hidden disabled>Sync</button><button id="resumeOutbox" class="subtle" hidden disabled>Retry outbox</button><button id="retryRouteTeardown" class="danger" hidden disabled>Retry route teardown</button><button id="muteRelationship" class="subtle" hidden disabled>Mute 8 hours</button></div>
+            <div class="buttonRow" data-legacy-direct><button id="syncMessages" class="subtle" hidden disabled>Sync</button><button id="resumeOutbox" class="subtle" hidden disabled>Retry outbox</button><button id="retryRouteTeardown" class="danger" hidden disabled>Retry route teardown</button><button id="muteRelationship" class="subtle" hidden disabled>Mute 8 hours</button></div>
           </div>
           <p id="selectedRelationshipState" class="relationshipState" role="status">Complete a fresh pairing to begin messaging.</p>
-          <details class="conversationDetails">
+          <details class="conversationDetails" data-legacy-direct>
             <summary>Privacy and relationship controls</summary>
             <p class="fieldHint">Durable pairwise messaging requires an authenticated relationship-local monotonic anchor. Ordinary browser storage is not hardware rollback-resistant.</p>
             <div class="relationshipControls">
@@ -125,7 +175,7 @@
               <button data-client-view-target="people">Add Contact</button>
             </div>
           </div>
-          <div class="nativeComposer">
+          <div class="nativeComposer" data-legacy-direct>
             <label class="visuallyHidden" for="messageText">Message</label>
             <textarea id="messageText" rows="2" maxlength="16384" placeholder="Message this relationship" disabled></textarea>
             <div class="messageComposerActions"><label class="attachmentFileControl" for="attachmentFile">Attach<input id="attachmentFile" type="file" disabled></label><button id="sendMessage" disabled>Send</button></div>
@@ -136,8 +186,8 @@
         </section>
 
         <section class="clientView nativePage" id="pairingView" data-client-view="people" hidden>
-          <div class="nativePageIntro"><p class="eyebrow">One-use pairing</p><h2>Pair in two steps</h2><p>Use a relay lobby in a few clicks, or exchange one expiring invitation.</p></div>
-          <div class="panel pairingQuickStart">
+          <div class="nativePageIntro" data-legacy-direct><p class="eyebrow">One-use pairing</p><h2>Pair in two steps</h2><p>Use a relay lobby in a few clicks, or exchange one expiring invitation.</p></div>
+          <div class="panel pairingQuickStart" data-legacy-direct>
           <p>Share one expiring invitation, then leave both clients open. The relay carries the encrypted handshake and both sides finish automatically.</p>
           <div class="pairingIdentityPrompt">
             <span class="pairingStepNumber" aria-hidden="true">1</span>
@@ -195,11 +245,30 @@
           </div>
           <p id="invitationResult" class="info" role="status">No reusable public relationship material is generated.</p>
           </div>
-          <div class="panel compact">
+          <div class="panel compact" data-legacy-direct>
           <div class="pairingHeader"><div><p class="eyebrow">Crash-resumable rendezvous</p><h3>Pending pairings</h3></div><button id="resumePairings" class="subtle">Resume all</button></div>
           <p id="pairingStatus" class="info" role="status">No pending rendezvous.</p>
           <div id="pendingPairingList" class="pendingPairingList">No pending rendezvous.</div>
           </div>
+          <section id="directV5Pairing" class="panel" aria-labelledby="directV5PairingTitle" hidden>
+            <h2 id="directV5PairingTitle">Pair a new Direct v5 relationship</h2>
+            <p class="fieldHint">Both devices need the same HTTPS relay. Exchange public authorities through an authenticated channel before creating an enrollment.</p>
+            <label for="directV5Role">Pairing role</label>
+            <select id="directV5Role"><option value="initiator">Create the enrollment</option><option value="responder">Accept an enrollment</option></select>
+            <button id="directV5GenerateAuthority" class="subtle" type="button">Generate fresh authority</button>
+            <label for="directV5LocalAuthority">Your public authority</label>
+            <textarea id="directV5LocalAuthority" rows="2" spellcheck="false" autocomplete="off" readonly></textarea>
+            <label for="directV5PeerAuthority">Peer public authority</label>
+            <textarea id="directV5PeerAuthority" rows="2" maxlength="3456" spellcheck="false" autocomplete="off"></textarea>
+            <button id="directV5PrepareEnrollment" class="subtle" type="button" disabled>Create private enrollment</button>
+            <label for="directV5Enrollment">Private enrollment</label>
+            <textarea id="directV5Enrollment" rows="2" maxlength="2732" spellcheck="false" autocomplete="off" readonly></textarea>
+            <label for="directV5EnrollmentDigest">Independently authenticated enrollment digest</label>
+            <input id="directV5EnrollmentDigest" maxlength="64" spellcheck="false" autocomplete="off" readonly>
+            <p class="fieldHint">Send the enrollment confidentially and use a separate authenticated channel to verify the digest. Keep both clients open during pairing.</p>
+            <button id="directV5StartPairing" type="button" disabled>Start pairing</button>
+            <p id="directV5PairingStatus" class="info" role="status">Generate your fresh authority to begin.</p>
+          </section>
         </section>
 
         <section class="clientView nativePage" id="youView" data-client-view="you" hidden>

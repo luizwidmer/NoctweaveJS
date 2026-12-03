@@ -58,58 +58,14 @@ export class NoctweaveBrowserPairingService {
   }
 
   async verifyRelay(endpoint, options = {}) {
-    const parsed = parseBrowserRelayEndpoint(endpoint);
-    const client = this.relayClientFactory(endpoint, {
-      authToken: normalizedOptionalSecret(options.authToken),
-      fetch: options.fetch,
-      WebSocket: options.WebSocket,
-      timeoutMs: options.timeoutMs,
-      crypto: this.crypto
+    return verifyBrowserRelay(endpoint, options, {
+      crypto: this.crypto,
+      relayClientFactory: this.relayClientFactory
     });
-    const [health, info] = await Promise.all([client.health(), client.info()]);
-    if (!health || typeof health !== "object" || Array.isArray(health) || Object.keys(health).length !== 0) {
-      throw new Error("The relay health check returned an incompatible response.");
-    }
-    if (!info || Object.keys(info).length !== 1 || !info.relayInfo ||
-        info.relayInfo.kind === "coordinator") {
-      throw new Error("The address did not return a compatible client-facing Noctweave relay profile.");
-    }
-    let capabilities;
-    try {
-      const relayManifest = info.relayInfo.protocolCapabilities;
-      if (!relayManifest || !Array.isArray(relayManifest.modules)) {
-        throw new TypeError("Relay capability modules are missing.");
-      }
-      const modules = relayManifest.modules.map(validateProtocolModuleCapability);
-      if (modules.some((module, index) => index > 0 && module.module <= modules[index - 1].module) ||
-          !modules.some(({ module, versions }) => module === "nw.core" && versions.includes(2))) {
-        throw new TypeError("Relay capability modules are not a sorted current manifest.");
-      }
-      capabilities = relayManifest;
-    } catch {
-      throw new Error("The relay does not advertise a valid Noctweave architecture-v2 capability manifest.");
-    }
-    if (!capabilities.modules.some((module) =>
-      module.module === "nw.opaque-route" && module.versions.includes(2))) {
-      throw new Error("The relay does not support opaque route v2 delivery.");
-    }
-    if (!capabilities.modules.some((module) =>
-      module.module === "nw.rendezvous-transport" && module.versions.includes(2))) {
-      throw new Error("The relay does not support rendezvous transport v2 pairing.");
-    }
-    return { endpoint: parsed, health, info };
   }
 
-  createPersona({ displayName, createdAt = swiftISODate() } = {}) {
-    const persona = {
-      stateSchema: browserPersonaStateSchema,
-      version: 2,
-      displayName: validateBrowserDisplayName(displayName),
-      relationships: [],
-      pendingPairings: [],
-      createdAt
-    };
-    return validateBrowserPersonaState(persona);
+  createPersona(options) {
+    return createBrowserPersonaState(options);
   }
 
   async createPairingInvitation({ createdAt = swiftISODate(), expiresAt } = {}) {
@@ -354,6 +310,63 @@ export class NoctweaveBrowserPairingService {
     return validateBrowserPersonaState(persona);
   }
 }
+
+export async function verifyBrowserRelay(endpoint, options, { crypto, relayClientFactory }) {
+  const parsed = parseBrowserRelayEndpoint(endpoint);
+  const client = relayClientFactory(endpoint, {
+    authToken: normalizedOptionalSecret(options.authToken),
+    fetch: options.fetch,
+    WebSocket: options.WebSocket,
+    timeoutMs: options.timeoutMs,
+    crypto
+  });
+  const [health, info] = await Promise.all([client.health(), client.info()]);
+  if (!health || typeof health !== "object" || Array.isArray(health) || Object.keys(health).length !== 0) {
+    throw new Error("The relay health check returned an incompatible response.");
+  }
+  if (!info || Object.keys(info).length !== 1 || !info.relayInfo ||
+      info.relayInfo.kind === "coordinator") {
+    throw new Error("The address did not return a compatible client-facing Noctweave relay profile.");
+  }
+  let capabilities;
+  try {
+    const relayManifest = info.relayInfo.protocolCapabilities;
+    if (!relayManifest || !Array.isArray(relayManifest.modules)) {
+      throw new TypeError("Relay capability modules are missing.");
+    }
+    const modules = relayManifest.modules.map(validateProtocolModuleCapability);
+    if (modules.some((module, index) => index > 0 && module.module <= modules[index - 1].module) ||
+        !modules.some(({ module, versions }) => module === "nw.core" && versions.includes(2))) {
+      throw new TypeError("Relay capability modules are not a sorted current manifest.");
+    }
+    capabilities = relayManifest;
+  } catch {
+    throw new Error("The relay does not advertise a valid Noctweave architecture-v2 capability manifest.");
+  }
+  if (!capabilities.modules.some((module) =>
+    module.module === "nw.opaque-route" && module.versions.includes(2))) {
+    throw new Error("The relay does not support opaque route v2 delivery.");
+  }
+  if (!capabilities.modules.some((module) =>
+    module.module === "nw.rendezvous-transport" && module.versions.includes(2))) {
+    throw new Error("The relay does not support rendezvous transport v2 pairing.");
+  }
+  return { endpoint: parsed, health, info };
+}
+
+
+export function createBrowserPersonaState({ displayName, createdAt = swiftISODate() } = {}) {
+  const persona = {
+    stateSchema: browserPersonaStateSchema,
+    version: 2,
+    displayName: validateBrowserDisplayName(displayName),
+    relationships: [],
+    pendingPairings: [],
+    createdAt
+  };
+  return validateBrowserPersonaState(persona);
+}
+
 
 export function validateBrowserPersonaState(value) {
   requireExactRecord(value, personaFields, "Browser persona");

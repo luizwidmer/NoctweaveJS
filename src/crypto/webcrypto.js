@@ -35,28 +35,55 @@ export class WebCryptoPrimitives {
   }
 
   async sha256(data) {
-    const digest = await this.subtle.digest("SHA-256", bytes(data, "data"));
+    return this.#digest("SHA-256", data);
+  }
+
+  async sha384(data) {
+    return this.#digest("SHA-384", data);
+  }
+
+  async #digest(hash, data) {
+    const digest = await this.subtle.digest(hash, bytes(data, "data"));
     return new Uint8Array(digest);
   }
 
-  async hmacSha256({ key, data }) {
+  async hmacSha256(input) {
+    return this.#hmac("SHA-256", input);
+  }
+
+  async hmacSha384(input) {
+    return this.#hmac("SHA-384", input);
+  }
+
+  async verifyHmacSha384({ key, data, tag }) {
+    const cryptoKey = await this.#importHmacKey("SHA-384", key, "verify");
+    return this.subtle.verify("HMAC", cryptoKey, bytes(tag, "tag"), bytes(data, "data"));
+  }
+
+  async #hmac(hash, { key, data }) {
+    const cryptoKey = await this.#importHmacKey(hash, key, "sign");
+    const signature = await this.subtle.sign("HMAC", cryptoKey, bytes(data, "data"));
+    return new Uint8Array(signature);
+  }
+
+  async #importHmacKey(hash, key, usage) {
     const keyBytes = copyBytes(key, "key");
     try {
-      const cryptoKey = await this.subtle.importKey(
-        "raw",
-        keyBytes,
-        { name: "HMAC", hash: "SHA-256" },
-        false,
-        ["sign"]
-      );
-      const signature = await this.subtle.sign("HMAC", cryptoKey, bytes(data, "data"));
-      return new Uint8Array(signature);
+      return await this.subtle.importKey("raw", keyBytes, { name: "HMAC", hash }, false, [usage]);
     } finally {
       wipeBytes(keyBytes);
     }
   }
 
-  async hkdfSha256({ ikm, salt = new Uint8Array(), info = new Uint8Array(), length }) {
+  async hkdfSha256(input) {
+    return this.#hkdf("SHA-256", input);
+  }
+
+  async hkdfSha384(input) {
+    return this.#hkdf("SHA-384", input);
+  }
+
+  async #hkdf(hash, { ikm, salt = new Uint8Array(), info = new Uint8Array(), length }) {
     if (!Number.isSafeInteger(length) || length <= 0) {
       throw new TypeError("length must be a positive safe integer");
     }
@@ -66,7 +93,7 @@ export class WebCryptoPrimitives {
       const bits = await this.subtle.deriveBits(
         {
           name: "HKDF",
-          hash: "SHA-256",
+          hash,
           salt: bytes(salt, "salt"),
           info: bytes(info, "info")
         },

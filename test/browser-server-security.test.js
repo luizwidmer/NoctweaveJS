@@ -2,13 +2,14 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { chmod, copyFile, mkdir, mkdtemp, open, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { createCompanionAccessToken } from "../examples/browser-client/companion-access.js";
 
 // Run the actual development server against synthetic private data only.
-test("development server publishes browser assets without exposing private files or symlink targets", async () => {
+test("development server publishes browser assets without exposing private files or symlink targets", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "noctweave-static-boundary-"));
   const root = join(directory, "checkout");
   const port = 35_000 + (process.pid % 10_000);
@@ -64,6 +65,42 @@ test("development server publishes browser assets without exposing private files
       } catch { /* Wait for the child listener. */ }
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
+    await t.test("disconnecting the browser cancels the upstream relay response", async () => {
+      const relay = createServer();
+      relay.listen(0, "127.0.0.1");
+      await once(relay, "listening");
+      const browser = new AbortController();
+      const relayRequest = {
+        method: "POST", body: "{}",
+        headers: { "x-relay-endpoint": `http://127.0.0.1:${relay.address().port}` }
+      };
+      try {
+        relay.once("request", (_request, response) => response.end("complete"));
+        const complete = await fetch(`${baseURL}/proxy/relay`, {
+          ...relayRequest, signal: AbortSignal.timeout(3_000)
+        });
+        assert.equal(complete.status, 200);
+        assert.equal(await complete.text(), "complete");
+
+        const requested = once(relay, "request", { signal: AbortSignal.timeout(3_000) });
+        const pending = fetch(`${baseURL}/proxy/relay`, { ...relayRequest, signal: browser.signal });
+        const outcome = pending.catch((error) => error);
+        const [request, response] = await requested;
+        assert.equal(request.url, "/relay");
+        const closed = once(response, "close", { signal: AbortSignal.timeout(3_000) });
+        response.write("partial");
+        browser.abort();
+        assert.equal((await outcome).name, "AbortError");
+        await closed;
+        assert.equal(response.writableFinished, false);
+      } finally {
+        browser.abort();
+        const closed = once(relay, "close");
+        relay.close();
+        relay.closeAllConnections();
+        await closed;
+      }
+    });
     for (const path of ["/client/", "/client/app.js", "/src/strict-json.js", "/wasm/dist/noctweave_oqs.wasm"]) {
       assert.equal((await fetch(baseURL + path)).status, 200, path);
     }

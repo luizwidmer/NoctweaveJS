@@ -20,33 +20,35 @@ import {
 import { validateProtocolModuleCapability } from "./architecture-v2.js";
 import { normalizeRelayEndpoint } from "./endpoint.js";
 import {
-  validateNoctweaveNetHostFetchV1,
+  validateNoctweaveNetHostFetchV2,
   validateNoctweaveNetHostObjectBody,
   validateNoctweaveNetHostPresenceV1,
   validateNoctweaveNetHostPutBody,
   validateNoctweaveNetHostReleaseBody,
   validateNoctweaveNetHostReleaseReceiptV1,
-  validateNoctweaveNetHostingReceiptV1
+  validateNoctweaveNetHostingReceiptV2
 } from "./noctweave-net-host-v1.js";
 import {
-  validateNoctwebDataAccountReceiptV1,
-  validateNoctwebDataAccountRegisterRequestV1,
-  validateNoctwebDataDatabaseCreateRequestV1,
-  validateNoctwebDataDatabaseReceiptV1,
-  validateNoctwebDataDeleteReceiptV1,
-  validateNoctwebDataRecordDeleteRequestV1,
-  validateNoctwebDataRecordGetRequestV1,
-  validateNoctwebDataRecordListRequestV1,
-  validateNoctwebDataRecordListV1,
-  validateNoctwebDataRecordPutRequestV1,
-  validateNoctwebDataRecordV1
-} from "./noctweb-data-v1.js";
+  validateNoctwebDataAccountReceiptV2,
+  validateNoctwebDataAccountRegisterRequestV2,
+  validateNoctwebDataDatabaseCreateRequestV2,
+  validateNoctwebDataDatabaseReceiptV2,
+  validateNoctwebDataDeleteReceiptV2,
+  validateNoctwebDataRecordDeleteRequestV2,
+  validateNoctwebDataRecordGetRequestV2,
+  validateNoctwebDataRecordListRequestV2,
+  validateNoctwebDataRecordListV2,
+  validateNoctwebDataRecordPutRequestV2,
+  validateNoctwebDataRecordV2
+} from "./noctweb-data-v2.js";
 import {
   requireBase64,
   requireCanonicalTimestamp,
   requireExactRecord,
   requireInteger,
-  requireRecord
+  requireNonzeroFixedBase64,
+  requireRecord,
+  timestampMilliseconds
 } from "./private-v2.js";
 import { canonicalJson, swiftUUID } from "./crypto/swift-canonical.js";
 import {
@@ -72,8 +74,18 @@ const encryptedAttachmentPayloadLimits = Object.freeze({
   maximumEncodedBytes: 128 * 1_024,
   maximumChunkCount: 512
 });
-const mlDsa65PublicKeyBytes = 1_952;
-const mlDsa65SignatureBytes = 3_309;
+const mediaBlobLimits = Object.freeze({
+  capabilityBytes: 32,
+  idempotencyKeyBytes: 32,
+  maximumChunkBytes: 512 * 1_024,
+  maximumChunks: 256,
+  minimumTTLSeconds: 60,
+  maximumTTLSeconds: 604_800,
+  defaultTTLSeconds: 86_400
+});
+const maximumMediaBlobExpiryClockSkewMilliseconds = 30_000;
+const mlDsa87PublicKeyBytes = 2_592;
+const mlDsa87SignatureBytes = 4_627;
 const maximumFederationNodes = 10_000;
 
 const relayErrorCodes = new Set([
@@ -134,6 +146,10 @@ const bindings = Object.freeze({
   }),
   uploadAttachment: Object.freeze({ module: "nw.blobs", version: 1, method: "upload", body: "chunk" }),
   fetchAttachment: Object.freeze({ module: "nw.blobs", version: 1, method: "fetch", body: "chunk" }),
+  createMediaBlob: Object.freeze({ module: "nw.media-blobs", version: 1, method: "create", body: "blob" }),
+  uploadMediaBlob: Object.freeze({ module: "nw.media-blobs", version: 1, method: "upload", body: "chunk" }),
+  fetchMediaBlob: Object.freeze({ module: "nw.media-blobs", version: 1, method: "fetch", body: "chunk" }),
+  releaseMediaBlob: Object.freeze({ module: "nw.media-blobs", version: 1, method: "release", body: null }),
   registerFederationNode: Object.freeze({
     module: "nw.federation", version: 1, method: "register",
     body: Object.freeze(["nodes", "snapshot"])
@@ -155,22 +171,22 @@ const bindings = Object.freeze({
     module: "nw.net-host", version: 1, method: "release", body: "release"
   }),
   createNoctwebDatabase: Object.freeze({
-    module: "nw.noctweb-data", version: 1, method: "create", body: "database"
+    module: "nw.noctweb-data", version: 2, method: "create", body: "database"
   }),
   registerNoctwebAccount: Object.freeze({
-    module: "nw.noctweb-data", version: 1, method: "register", body: "account"
+    module: "nw.noctweb-data", version: 2, method: "register", body: "account"
   }),
   putNoctwebRecord: Object.freeze({
-    module: "nw.noctweb-data", version: 1, method: "put", body: "record"
+    module: "nw.noctweb-data", version: 2, method: "put", body: "record"
   }),
   getNoctwebRecord: Object.freeze({
-    module: "nw.noctweb-data", version: 1, method: "get", body: "record"
+    module: "nw.noctweb-data", version: 2, method: "get", body: "record"
   }),
   listNoctwebRecords: Object.freeze({
-    module: "nw.noctweb-data", version: 1, method: "list", body: "records"
+    module: "nw.noctweb-data", version: 2, method: "list", body: "records"
   }),
   deleteNoctwebRecord: Object.freeze({
-    module: "nw.noctweb-data", version: 1, method: "delete", body: "deletion"
+    module: "nw.noctweb-data", version: 2, method: "delete", body: "deletion"
   })
 });
 
@@ -282,6 +298,23 @@ export const relayRequests = Object.freeze({
     requireRecord(request, "Attachment retrieval request");
     return makeRequest(bindings.fetchAttachment, request, authToken);
   },
+  createMediaBlob(request, authToken) {
+    requireRecord(request, "Media blob create request");
+    const { ttlSeconds = mediaBlobLimits.defaultTTLSeconds } = request;
+    return makeRequest(bindings.createMediaBlob, { request: { ...request, ttlSeconds } }, authToken);
+  },
+  uploadMediaBlob(request, authToken) {
+    requireRecord(request, "Media blob upload request");
+    return makeRequest(bindings.uploadMediaBlob, { request: { ...request } }, authToken);
+  },
+  fetchMediaBlob(request, authToken) {
+    requireRecord(request, "Media blob fetch request");
+    return makeRequest(bindings.fetchMediaBlob, { request: { ...request } }, authToken);
+  },
+  releaseMediaBlob(request, authToken) {
+    requireRecord(request, "Media blob release request");
+    return makeRequest(bindings.releaseMediaBlob, { request: { ...request } }, authToken);
+  },
   registerFederationNode(request, authToken) {
     return makeRequest(
       bindings.registerFederationNode,
@@ -323,39 +356,39 @@ export const relayRequests = Object.freeze({
   createNoctwebDatabase(request, authToken) {
     return makeRequest(
       bindings.createNoctwebDatabase,
-      { request: validateNoctwebDataDatabaseCreateRequestV1(request) },
+      { request: validateNoctwebDataDatabaseCreateRequestV2(request) },
       authToken
     );
   },
   registerNoctwebAccount(request, authToken) {
     return makeRequest(
       bindings.registerNoctwebAccount,
-      { request: validateNoctwebDataAccountRegisterRequestV1(request) },
+      { request: validateNoctwebDataAccountRegisterRequestV2(request) },
       authToken
     );
   },
   putNoctwebRecord(request) {
     return makeRequest(
       bindings.putNoctwebRecord,
-      { request: validateNoctwebDataRecordPutRequestV1(request) }
+      { request: validateNoctwebDataRecordPutRequestV2(request) }
     );
   },
   getNoctwebRecord(request) {
     return makeRequest(
       bindings.getNoctwebRecord,
-      { request: validateNoctwebDataRecordGetRequestV1(request) }
+      { request: validateNoctwebDataRecordGetRequestV2(request) }
     );
   },
   listNoctwebRecords(request) {
     return makeRequest(
       bindings.listNoctwebRecords,
-      { request: validateNoctwebDataRecordListRequestV1(request) }
+      { request: validateNoctwebDataRecordListRequestV2(request) }
     );
   },
   deleteNoctwebRecord(request) {
     return makeRequest(
       bindings.deleteNoctwebRecord,
-      { request: validateNoctwebDataRecordDeleteRequestV1(request) }
+      { request: validateNoctwebDataRecordDeleteRequestV2(request) }
     );
   }
 });
@@ -420,6 +453,14 @@ function validateResponseBody(binding, body, request) {
   case "nw.core/info": validateRelayInfoV2(body.relayInfo); break;
   case "nw.blobs/upload":
   case "nw.blobs/fetch": validateAttachmentChunkResponse(body.chunk, request.body); break;
+  case "nw.media-blobs/create":
+    validateMediaBlobCreatedResponse(body.blob, request.body.request);
+    break;
+  case "nw.media-blobs/upload":
+  case "nw.media-blobs/fetch":
+    validateMediaBlobChunkResponse(body.chunk, request.body.request);
+    break;
+  case "nw.media-blobs/release": break;
   case "nw.opaque-route/create":
   case "nw.opaque-route/renew":
   case "nw.opaque-route/teardown": validateOpaqueReceiveRouteV2(body.route); break;
@@ -451,10 +492,10 @@ function validateResponseBody(binding, body, request) {
   case "nw.federation/register":
   case "nw.federation/list": validateFederationNodesResponse(body); break;
   case "nw.net-host/put":
-    validateNoctweaveNetHostingReceiptV1(body.receipt, request.body.objectID);
+    validateNoctweaveNetHostingReceiptV2(body.receipt, request.body.objectID);
     break;
   case "nw.net-host/get":
-    validateNoctweaveNetHostFetchV1(body.object, request.body.objectID);
+    validateNoctweaveNetHostFetchV2(body.object, request.body.objectID);
     break;
   case "nw.net-host/has":
     validateNoctweaveNetHostPresenceV1(body.presence, request.body.objectID);
@@ -463,20 +504,20 @@ function validateResponseBody(binding, body, request) {
     validateNoctweaveNetHostReleaseReceiptV1(body.release, request.body.objectID);
     break;
   case "nw.noctweb-data/create":
-    validateNoctwebDataDatabaseReceiptV1(body.database);
+    validateNoctwebDataDatabaseReceiptV2(body.database);
     if (body.database.databaseID !== request.body.request.databaseID) {
       throw new TypeError("Noctweb database receipt does not match its request.");
     }
     break;
   case "nw.noctweb-data/register":
-    validateNoctwebDataAccountReceiptV1(body.account);
+    validateNoctwebDataAccountReceiptV2(body.account);
     if (body.account.databaseID !== request.body.request.databaseID ||
         body.account.accountID !== request.body.request.accountID) {
       throw new TypeError("Noctweb account receipt does not match its request.");
     }
     break;
   case "nw.noctweb-data/put":
-    validateNoctwebDataRecordV1(body.record);
+    validateNoctwebDataRecordV2(body.record);
     if (body.record.databaseID !== request.body.request.databaseID ||
         body.record.collection !== request.body.request.collection ||
         body.record.recordID !== request.body.request.recordID ||
@@ -494,7 +535,7 @@ function validateResponseBody(binding, body, request) {
     }
     break;
   case "nw.noctweb-data/get": {
-    validateNoctwebDataRecordV1(body.record);
+    validateNoctwebDataRecordV2(body.record);
     if (body.record.databaseID !== request.body.request.databaseID ||
         body.record.collection !== request.body.request.collection ||
         body.record.recordID !== request.body.request.recordID ||
@@ -504,7 +545,7 @@ function validateResponseBody(binding, body, request) {
     break;
   }
   case "nw.noctweb-data/list":
-    validateNoctwebDataRecordListV1(body.records);
+    validateNoctwebDataRecordListV2(body.records);
     {
     if (body.records.records.length > request.body.request.limit ||
         body.records.records.some((record) =>
@@ -518,7 +559,7 @@ function validateResponseBody(binding, body, request) {
     }
     break;
   case "nw.noctweb-data/delete":
-    validateNoctwebDataDeleteReceiptV1(body.deletion);
+    validateNoctwebDataDeleteReceiptV2(body.deletion);
     if (body.deletion.databaseID !== request.body.request.databaseID ||
         body.deletion.collection !== request.body.request.collection ||
         body.deletion.recordID !== request.body.request.recordID ||
@@ -639,7 +680,7 @@ function validateRelayInfoV2(value) {
   if (value.federationDirectoryPublicKey !== null) {
     requireBase64(
       value.federationDirectoryPublicKey,
-      mlDsa65PublicKeyBytes,
+      mlDsa87PublicKeyBytes,
       "Federation directory public key"
     );
   }
@@ -649,7 +690,7 @@ function validateRelayInfoV2(value) {
   if (value.openFederationDiscovery !== null) {
     validateOpenFederationDiscoverySupport(value.openFederationDiscovery);
   }
-  if (value.relayIdentity !== null) validateSignedRelayIdentityClaimV1(value.relayIdentity);
+  if (value.relayIdentity !== null) validateSignedRelayIdentityClaimV2(value.relayIdentity);
   return value;
 }
 
@@ -733,21 +774,21 @@ function validateRelayICEURL(value) {
   return value;
 }
 
-function validateSignedRelayIdentityClaimV1(value) {
+function validateSignedRelayIdentityClaimV2(value) {
   requireExactRecord(
     value,
     ["claim", "signatureAlgorithm", "signature"],
     [],
     "Signed relay identity"
   );
-  validateRelayIdentityClaimV1(value.claim);
-  if (value.signatureAlgorithm !== "ML-DSA-65") {
+  validateRelayIdentityClaimV2(value.claim);
+  if (value.signatureAlgorithm !== "ML-DSA-87") {
     throw new TypeError("Relay identity signature algorithm is invalid.");
   }
-  requireBase64(value.signature, mlDsa65SignatureBytes, "Relay identity signature");
+  requireBase64(value.signature, mlDsa87SignatureBytes, "Relay identity signature");
 }
 
-function validateRelayIdentityClaimV1(value) {
+function validateRelayIdentityClaimV2(value) {
   requireExactRecord(
     value,
     [
@@ -768,12 +809,12 @@ function validateRelayIdentityClaimV1(value) {
     [],
     "Relay identity claim"
   );
-  if (value.version !== 1) throw new TypeError("Relay identity version is invalid.");
+  if (value.version !== 2) throw new TypeError("Relay identity version is invalid.");
   if (typeof value.relayID !== "string" ||
-      !/^nwr1[0-9a-f]{64}$/u.test(value.relayID)) {
+      !/^nwr2[0-9a-f]{96}$/u.test(value.relayID)) {
     throw new TypeError("Relay identity ID is invalid.");
   }
-  requireBase64(value.signingPublicKey, mlDsa65PublicKeyBytes, "Relay identity public key");
+  requireBase64(value.signingPublicKey, mlDsa87PublicKeyBytes, "Relay identity public key");
   requireInteger(value.sequence, "Relay identity sequence", 0, Number.MAX_SAFE_INTEGER);
   if (!["standard", "passthrough", "host", "coordinator"].includes(value.relayKind) ||
       !["solo", "manual", "curated", "open"].includes(value.federationMode)) {
@@ -793,9 +834,12 @@ function validateRelayIdentityClaimV1(value) {
   }
   if (value.noctwebSuffix !== null) validateNoctwebRelaySuffixV1(value.noctwebSuffix);
   if (value.hostSigningPublicKey !== null) {
-    requireBase64(value.hostSigningPublicKey, 32, "Relay host signing public key");
+    requireBase64(value.hostSigningPublicKey, mlDsa87PublicKeyBytes, "Relay host signing public key");
+    if (value.hostSigningPublicKey === value.signingPublicKey) {
+      throw new TypeError("Relay host signing key must differ from the relay identity key.");
+    }
   }
-  requireBase64(value.capabilityDigest, 32, "Relay capability digest");
+  requireBase64(value.capabilityDigest, 48, "Relay capability digest");
   const issuedAt = boundedRelayTimestamp(value.issuedAt, "Relay identity issuedAt");
   const expiresAt = boundedRelayTimestamp(value.expiresAt, "Relay identity expiresAt");
   if (expiresAt <= issuedAt || expiresAt - issuedAt > 7 * 24 * 60 * 60 * 1_000) {
@@ -966,7 +1010,7 @@ function validateRelayEndpoint(value) {
   if (value.directorySigningPublicKey !== null) {
     requireBase64(
       value.directorySigningPublicKey,
-      mlDsa65PublicKeyBytes,
+      mlDsa87PublicKeyBytes,
       "Directory signing public key"
     );
   }
@@ -1098,7 +1142,7 @@ function validateFederationDirectorySnapshot(value) {
     [],
     "Federation directory snapshot"
   );
-  if (value.version !== 1 || !["solo", "manual", "curated", "open"].includes(value.mode)) {
+  if (value.version !== 2 || !["solo", "manual", "curated", "open"].includes(value.mode)) {
     throw new TypeError("Federation directory snapshot version or mode is invalid.");
   }
   if (value.federationName !== null) {
@@ -1121,10 +1165,10 @@ function validateFederationDirectorySnapshot(value) {
       throw new TypeError("Federation snapshot signature fields must both be null or both be present.");
     }
   } else {
-    if (value.signatureAlgorithm !== "ML-DSA-65") {
+    if (value.signatureAlgorithm !== "ML-DSA-87") {
       throw new TypeError("Federation snapshot signature algorithm is invalid.");
     }
-    requireBase64(value.signature, mlDsa65SignatureBytes, "Federation snapshot signature");
+    requireBase64(value.signature, mlDsa87SignatureBytes, "Federation snapshot signature");
   }
   return value;
 }
@@ -1145,6 +1189,31 @@ function validateAttachmentChunkResponse(value, requestBody) {
       value.chunkIndex !== requestBody.chunkIndex) {
     throw new TypeError("Attachment response does not correlate to its request coordinates.");
   }
+}
+
+function validateMediaBlobCreatedResponse(value, request) {
+  requireExactRecord(value, ["blobID", "blobCapability", "chunkCount", "expiresAt"], [], "Created media blob");
+  if (!canonicalUUID(value.blobID) || value.blobID.toLowerCase() !== request.blobID.toLowerCase() ||
+      value.blobCapability !== request.blobCapability || value.chunkCount !== request.chunkCount) {
+    throw new TypeError("Created media blob does not match its request.");
+  }
+  const expiresAt = timestampMilliseconds(value.expiresAt, "Media blob expiry");
+  const now = Date.now();
+  // A retry can return the original expiry after part of the retention period has elapsed.
+  if (expiresAt <= now ||
+      expiresAt > now + request.ttlSeconds * 1_000 + maximumMediaBlobExpiryClockSkewMilliseconds) {
+    throw new TypeError("Media blob expiry is outside the active retention period.");
+  }
+}
+
+function validateMediaBlobChunkResponse(value, request) {
+  requireExactRecord(value, ["blobID", "chunkIndex", "payload"], [], "Media blob chunk");
+  if (!canonicalUUID(value.blobID) || value.blobID.toLowerCase() !== request.blobID.toLowerCase() ||
+      value.chunkIndex !== request.chunkIndex ||
+      (request.payload !== undefined && value.payload !== request.payload)) {
+    throw new TypeError("Media blob chunk does not match its request.");
+  }
+  validateMediaBlobPayload(value.payload);
 }
 
 function validateCanonicalIntegerList(value, label, minimumCount, maximumCount, minimum, maximum) {
@@ -1256,6 +1325,25 @@ function validateRequestBody(binding, body) {
     requireExactRecord(body, ["attachmentId", "chunkIndex"], [], "Attachment fetch body");
     validateAttachmentCoordinates(body);
     break;
+  case "nw.media-blobs/create": {
+    const request = validateMediaBlobRequest(body, ["chunkCount", "ttlSeconds"], "Media blob create request");
+    requireInteger(request.chunkCount, "Media blob chunk count", 1, mediaBlobLimits.maximumChunks);
+    requireInteger(request.ttlSeconds, "Media blob TTL", mediaBlobLimits.minimumTTLSeconds, mediaBlobLimits.maximumTTLSeconds);
+    break;
+  }
+  case "nw.media-blobs/upload": {
+    const request = validateMediaBlobRequest(body, ["chunkIndex", "payload", "idempotencyKey"], "Media blob upload request");
+    requireInteger(request.chunkIndex, "Media blob chunk index", 0, mediaBlobLimits.maximumChunks - 1);
+    validateMediaBlobPayload(request.payload);
+    requireBase64(request.idempotencyKey, mediaBlobLimits.idempotencyKeyBytes, "Media blob upload idempotency key");
+    break;
+  }
+  case "nw.media-blobs/fetch": {
+    const request = validateMediaBlobRequest(body, ["chunkIndex"], "Media blob fetch request");
+    requireInteger(request.chunkIndex, "Media blob chunk index", 0, mediaBlobLimits.maximumChunks - 1);
+    break;
+  }
+  case "nw.media-blobs/release": validateMediaBlobRequest(body, [], "Media blob release request"); break;
   case "nw.federation/register": validateFederationNodeRegistrationRequest(body); break;
   case "nw.federation/list": validateListFederationNodesRequest(body); break;
   case "nw.net-host/put": validateNoctweaveNetHostPutBody(body); break;
@@ -1264,27 +1352,27 @@ function validateRequestBody(binding, body) {
   case "nw.net-host/release": validateNoctweaveNetHostReleaseBody(body); break;
   case "nw.noctweb-data/create":
     requireExactRecord(body, ["request"], [], "Noctweb database request body");
-    validateNoctwebDataDatabaseCreateRequestV1(body.request);
+    validateNoctwebDataDatabaseCreateRequestV2(body.request);
     break;
   case "nw.noctweb-data/register":
     requireExactRecord(body, ["request"], [], "Noctweb account request body");
-    validateNoctwebDataAccountRegisterRequestV1(body.request);
+    validateNoctwebDataAccountRegisterRequestV2(body.request);
     break;
   case "nw.noctweb-data/put":
     requireExactRecord(body, ["request"], [], "Noctweb record put body");
-    validateNoctwebDataRecordPutRequestV1(body.request);
+    validateNoctwebDataRecordPutRequestV2(body.request);
     break;
   case "nw.noctweb-data/get":
     requireExactRecord(body, ["request"], [], "Noctweb record get body");
-    validateNoctwebDataRecordGetRequestV1(body.request);
+    validateNoctwebDataRecordGetRequestV2(body.request);
     break;
   case "nw.noctweb-data/list":
     requireExactRecord(body, ["request"], [], "Noctweb record list body");
-    validateNoctwebDataRecordListRequestV1(body.request);
+    validateNoctwebDataRecordListRequestV2(body.request);
     break;
   case "nw.noctweb-data/delete":
     requireExactRecord(body, ["request"], [], "Noctweb record deletion body");
-    validateNoctwebDataRecordDeleteRequestV1(body.request);
+    validateNoctwebDataRecordDeleteRequestV2(body.request);
     break;
   default: throw new TypeError("Relay request binding has no body validator.");
   }
@@ -1295,6 +1383,25 @@ function validateAttachmentCoordinates(body) {
       body.chunkIndex < 0 ||
       body.chunkIndex >= encryptedAttachmentPayloadLimits.maximumChunkCount) {
     throw new TypeError("Attachment coordinates are invalid.");
+  }
+}
+
+function validateMediaBlobRequest(body, additionalFields, label) {
+  requireExactRecord(body, ["request"], [], "Media blob request body");
+  const request = requireExactRecord(body.request, ["blobID", "blobCapability", ...additionalFields], [], label);
+  if (!canonicalUUID(request.blobID)) throw new TypeError("Media blob ID is invalid.");
+  requireNonzeroFixedBase64(request.blobCapability, mediaBlobLimits.capabilityBytes, "Media blob capability");
+  return request;
+}
+
+function validateMediaBlobPayload(value) {
+  const maximumEncodedBytes = 4 * Math.ceil(mediaBlobLimits.maximumChunkBytes / 3);
+  if (typeof value !== "string" || value.length === 0 || value.length > maximumEncodedBytes) {
+    throw new TypeError("Media blob payload exceeds its protocol size bounds.");
+  }
+  const payload = requireBase64(value, undefined, "Media blob payload");
+  if (payload.byteLength > mediaBlobLimits.maximumChunkBytes) {
+    throw new TypeError("Media blob payload exceeds its protocol size bounds.");
   }
 }
 

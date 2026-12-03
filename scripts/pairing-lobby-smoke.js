@@ -4,15 +4,17 @@ import {
   NoctweaveCryptoSuite,
   NoctweaveOQSWasmAdapter,
   NoctweaveRelayClient,
-  PairingLobbyHostSessionV1,
-  PairingLobbyRequesterSessionV1,
   WebCryptoPrimitives,
-  createContactPairingInvitationV2,
   decodeNoctweavePairingLinkV1,
-  encodeNoctweavePairingLinkV1,
   swiftISODate,
   verifyPairingLobbyListingV1
 } from "../src/index.js";
+import {
+  PairingLobbyHostSessionV1,
+  PairingLobbyRequesterSessionV1
+} from "../src/pairing-lobby-v1.js";
+import { createContactPairingInvitationV2 } from "../src/contact-pairing-v2.js";
+import { encodeNoctweavePairingLinkV1 } from "../src/pairing-link-v1.js";
 
 const options = parseArgs(process.argv.slice(2));
 const endpoint = options.relay ?? "http://127.0.0.1:9340";

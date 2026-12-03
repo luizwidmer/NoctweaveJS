@@ -10,9 +10,7 @@ import { canonicalJsonBytes, swiftISODate } from "./crypto/swift-canonical.js";
 import { bytes } from "./crypto/webcrypto.js";
 import {
   concatBytes,
-  cryptoHkdfSha256,
   cryptoRandomBytes,
-  cryptoSha256,
   encodeBase64,
   equalBytes,
   freezeWire,
@@ -45,22 +43,23 @@ const terminationReasons = new Set([
   "declined", "canceled", "completed", "busy", "unavailable", "failed", "securityError", "expired"
 ]);
 const declineReasons = new Set(["declined", "busy", "unavailable"]);
-const rootDomain = encoder.encode("org.noctweave.call.root/v1");
-const transcriptDomain = encoder.encode("org.noctweave.call.transcript/v1");
-const mediaKeyDomain = encoder.encode("org.noctweave.call.media-key/v1");
-const mediaAADDomain = encoder.encode("org.noctweave.call.media-aad/v1");
+const rootDomain = encoder.encode("org.noctweave.call.root/v2");
+const transcriptDomain = encoder.encode("org.noctweave.call.transcript/v2");
+const mediaKeyDomain = encoder.encode("org.noctweave.call.media-key/v2");
+const mediaAADDomain = encoder.encode("org.noctweave.call.media-aad/v2");
 const maximumSafeSequence = Number.MAX_SAFE_INTEGER;
 const mediaHeaderBytes = 14;
 const gcmTagBytes = 16;
 
-export const noctweaveCallV1 = Object.freeze({
-  version: 1,
+export const noctweaveCallV2 = Object.freeze({
+  version: 2,
   module: "nw.call",
-  agreementPublicKeyBytes: 1_184,
-  agreementSecretKeyBytes: 2_400,
-  kemCiphertextBytes: 1_088,
+  agreementPublicKeyBytes: 1_568,
+  agreementSecretKeyBytes: 3_168,
+  kemCiphertextBytes: 1_568,
   sharedSecretBytes: 32,
-  digestBytes: 32,
+  digestBytes: 48,
+  rootKeyBytes: 48,
   maximumTracks: 4,
   maximumCodecsPerTrack: 8,
   maximumCodecParameters: 16,
@@ -74,29 +73,29 @@ export const noctweaveCallV1 = Object.freeze({
   allowedSealedMediaByteCounts: Object.freeze([512, 1_024, 2_048, 4_096, 8_192, 16_384])
 });
 
-export const callV1ModuleCapability = Object.freeze({
-  module: noctweaveCallV1.module,
-  versions: Object.freeze([1]),
+export const callV2ModuleCapability = Object.freeze({
+  module: noctweaveCallV2.module,
+  versions: Object.freeze([noctweaveCallV2.version]),
   status: "experimental",
   limits: Object.freeze({
-    maxCallDurationSeconds: noctweaveCallV1.maximumCallDurationSeconds,
-    maxCandidates: noctweaveCallV1.maximumCandidates,
-    maxMediaPayloadBytes: noctweaveCallV1.maximumMediaPayloadBytes,
-    maxSignalLifetimeSeconds: noctweaveCallV1.maximumSignalLifetimeSeconds,
-    maxTracks: noctweaveCallV1.maximumTracks,
-    replayWindow: noctweaveCallV1.replayWindowSize
+    maxCallDurationSeconds: noctweaveCallV2.maximumCallDurationSeconds,
+    maxCandidates: noctweaveCallV2.maximumCandidates,
+    maxMediaPayloadBytes: noctweaveCallV2.maximumMediaPayloadBytes,
+    maxSignalLifetimeSeconds: noctweaveCallV2.maximumSignalLifetimeSeconds,
+    maxTracks: noctweaveCallV2.maximumTracks,
+    replayWindow: noctweaveCallV2.replayWindowSize
   })
 });
 
-export class CallV1Error extends Error {
+export class CallV2Error extends Error {
   constructor(code, message = code) {
     super(message);
-    this.name = "CallV1Error";
+    this.name = "CallV2Error";
     this.code = code;
   }
 }
 
-export function enableCallV1(value = createProtocolCapabilityManifest()) {
+export function enableCallV2(value = createProtocolCapabilityManifest()) {
   const manifest = validateProtocolCapabilityManifest(value);
   const callType = createContentTypeCapabilityV2({
     authority: standardContentTypes.callSignal.authority,
@@ -106,8 +105,8 @@ export function enableCallV1(value = createProtocolCapabilityManifest()) {
   return createProtocolCapabilityManifest({
     architectureVersion: manifest.architectureVersion,
     modules: [
-      ...manifest.modules.filter(({ module }) => module !== noctweaveCallV1.module),
-      callV1ModuleCapability
+      ...manifest.modules.filter(({ module }) => module !== noctweaveCallV2.module),
+      callV2ModuleCapability
     ],
     contentTypes: [
       ...manifest.contentTypes.filter(({ authority, name }) =>
@@ -117,16 +116,16 @@ export function enableCallV1(value = createProtocolCapabilityManifest()) {
   });
 }
 
-export function supportsCallV1(value) {
+export function supportsCallV2(value) {
   const manifest = validateProtocolCapabilityManifest(value);
   return manifest.modules.some(({ module, versions }) =>
-    module === noctweaveCallV1.module && versions.includes(1)) &&
+    module === noctweaveCallV2.module && versions.includes(noctweaveCallV2.version)) &&
     manifest.contentTypes.some(({ authority, name, majorVersions }) =>
       authority === standardContentTypes.callSignal.authority &&
-      name === standardContentTypes.callSignal.name && majorVersions.includes(1));
+      name === standardContentTypes.callSignal.name && majorVersions.includes(standardContentTypes.callSignal.major));
 }
 
-export function validateCallCodecV1(value) {
+export function validateCallCodecV2(value) {
   requireExactRecord(value, ["identifier", "mediaKind", "clockRate", "channels", "parameters"], [], "Call codec");
   const identifier = boundedIdentifier(value.identifier, "Call codec identifier");
   const mediaKind = requireEnum(value.mediaKind, mediaKinds, "Call codec mediaKind");
@@ -134,22 +133,22 @@ export function validateCallCodecV1(value) {
   const channels = requireInteger(value.channels, "Call codec channels", 1, 8);
   requireRecord(value.parameters, "Call codec parameters");
   const entries = Object.entries(value.parameters);
-  if (entries.length > noctweaveCallV1.maximumCodecParameters) {
-    throw new CallV1Error("invalidCodec", "Call codec parameters exceed their bound.");
+  if (entries.length > noctweaveCallV2.maximumCodecParameters) {
+    throw new CallV2Error("invalidCodec", "Call codec parameters exceed their bound.");
   }
   const parameters = {};
   for (const [key, rawValue] of entries.sort(([left], [right]) => left.localeCompare(right))) {
     const parameterKey = boundedIdentifier(key, "Call codec parameter", 96);
     if (typeof rawValue !== "string" || encoder.encode(rawValue).byteLength > 256 || /\p{Cc}/u.test(rawValue)) {
-      throw new CallV1Error("invalidCodec", "Call codec parameter value is invalid.");
+      throw new CallV2Error("invalidCodec", "Call codec parameter value is invalid.");
     }
     parameters[parameterKey] = rawValue;
   }
   return freezeWire({ identifier, mediaKind, clockRate, channels, parameters });
 }
 
-export const callCodecV1 = Object.freeze({
-  opus: validateCallCodecV1({
+export const callCodecV2 = Object.freeze({
+  opus: validateCallCodecV2({
     identifier: "opus",
     mediaKind: "audio",
     clockRate: 48_000,
@@ -158,38 +157,38 @@ export const callCodecV1 = Object.freeze({
   })
 });
 
-export function validateCallTrackOfferV1(value) {
+export function validateCallTrackOfferV2(value) {
   requireExactRecord(value, ["trackID", "mediaKind", "direction", "codecs"], [], "Call track offer");
   const trackID = requireInteger(value.trackID, "Call trackID", 1, 0xffff);
   const mediaKind = requireEnum(value.mediaKind, mediaKinds, "Call track mediaKind");
   const direction = requireEnum(value.direction, mediaDirections, "Call track direction");
   if (!Array.isArray(value.codecs) || value.codecs.length === 0 ||
-      value.codecs.length > noctweaveCallV1.maximumCodecsPerTrack) {
-    throw new CallV1Error("invalidOffer", "Call track codecs exceed their bounds.");
+      value.codecs.length > noctweaveCallV2.maximumCodecsPerTrack) {
+    throw new CallV2Error("invalidOffer", "Call track codecs exceed their bounds.");
   }
-  const codecs = value.codecs.map(validateCallCodecV1);
+  const codecs = value.codecs.map(validateCallCodecV2);
   if (new Set(codecs.map(({ identifier }) => identifier)).size !== codecs.length ||
       codecs.some((codec) => codec.mediaKind !== mediaKind)) {
-    throw new CallV1Error("invalidOffer", "Call track codecs are incompatible or duplicated.");
+    throw new CallV2Error("invalidOffer", "Call track codecs are incompatible or duplicated.");
   }
   return freezeWire({ trackID, mediaKind, direction, codecs });
 }
 
-export function validateCallTransportCandidateV1(value) {
+export function validateCallTransportCandidateV2(value) {
   requireExactRecord(value, ["candidateID", "kind", "privacy", "priority", "descriptor"], [], "Call transport candidate");
   const candidateID = canonicalUUID(value.candidateID, "Call candidateID");
   const kind = requireEnum(value.kind, transportKinds, "Call transport kind");
   const privacy = requireEnum(value.privacy, transportPrivacyModes, "Call transport privacy");
   const priority = requireInteger(value.priority, "Call transport priority", 0, 0xffff);
   const descriptor = requireBase64(value.descriptor, undefined, "Call transport descriptor");
-  if (descriptor.byteLength === 0 || descriptor.byteLength > noctweaveCallV1.maximumCandidateDescriptorBytes ||
+  if (descriptor.byteLength === 0 || descriptor.byteLength > noctweaveCallV2.maximumCandidateDescriptorBytes ||
       (kind === "relayWebSocket" && privacy !== "relayMediated")) {
-    throw new CallV1Error("invalidCandidate", "Call transport candidate is invalid.");
+    throw new CallV2Error("invalidCandidate", "Call transport candidate is invalid.");
   }
   return freezeWire({ candidateID, kind, privacy, priority, descriptor: value.descriptor });
 }
 
-export function validateCallOfferV1(value) {
+export function validateCallOfferV2(value) {
   requireExactRecord(
     value,
     ["initiatorAgreementPublicKey", "tracks", "candidates", "maximumDurationSeconds"],
@@ -198,26 +197,26 @@ export function validateCallOfferV1(value) {
   );
   requireNonzeroFixedBase64(
     value.initiatorAgreementPublicKey,
-    noctweaveCallV1.agreementPublicKeyBytes,
+    noctweaveCallV2.agreementPublicKeyBytes,
     "Call ML-KEM public key"
   );
   if (!Array.isArray(value.tracks) || value.tracks.length === 0 ||
-      value.tracks.length > noctweaveCallV1.maximumTracks ||
+      value.tracks.length > noctweaveCallV2.maximumTracks ||
       !Array.isArray(value.candidates) || value.candidates.length === 0 ||
-      value.candidates.length > noctweaveCallV1.maximumCandidates) {
-    throw new CallV1Error("invalidOffer", "Call offer collections exceed their bounds.");
+      value.candidates.length > noctweaveCallV2.maximumCandidates) {
+    throw new CallV2Error("invalidOffer", "Call offer collections exceed their bounds.");
   }
-  const tracks = value.tracks.map(validateCallTrackOfferV1);
-  const candidates = value.candidates.map(validateCallTransportCandidateV1);
+  const tracks = value.tracks.map(validateCallTrackOfferV2);
+  const candidates = value.candidates.map(validateCallTransportCandidateV2);
   if (new Set(tracks.map(({ trackID }) => trackID)).size !== tracks.length ||
       new Set(candidates.map(({ candidateID }) => candidateID)).size !== candidates.length) {
-    throw new CallV1Error("invalidOffer", "Call offer identifiers must be unique.");
+    throw new CallV2Error("invalidOffer", "Call offer identifiers must be unique.");
   }
   const maximumDurationSeconds = requireInteger(
     value.maximumDurationSeconds,
     "Call maximum duration",
-    noctweaveCallV1.minimumCallDurationSeconds,
-    noctweaveCallV1.maximumCallDurationSeconds
+    noctweaveCallV2.minimumCallDurationSeconds,
+    noctweaveCallV2.maximumCallDurationSeconds
   );
   return freezeWire({
     initiatorAgreementPublicKey: value.initiatorAgreementPublicKey,
@@ -227,11 +226,11 @@ export function validateCallOfferV1(value) {
   });
 }
 
-export async function callOfferDigestV1(crypto, value) {
-  return cryptoSha256(crypto, canonicalJsonBytes(validateCallOfferV1(value)));
+export async function callOfferDigestV2(crypto, value) {
+  return cryptoSha384(crypto, canonicalJsonBytes(validateCallOfferV2(value)));
 }
 
-export function validateCallTrackSelectionV1(value) {
+export function validateCallTrackSelectionV2(value) {
   requireExactRecord(value, ["trackID", "codecIdentifier"], [], "Call track selection");
   return freezeWire({
     trackID: requireInteger(value.trackID, "Call selected trackID", 1, 0xffff),
@@ -239,30 +238,30 @@ export function validateCallTrackSelectionV1(value) {
   });
 }
 
-export function validateCallAnswerV1(value) {
+export function validateCallAnswerV2(value) {
   requireExactRecord(
     value,
     ["offerDigest", "kemCiphertext", "tracks", "selectedCandidateID", "responderCandidates"],
     [],
     "Call answer"
   );
-  requireBase64(value.offerDigest, noctweaveCallV1.digestBytes, "Call offer digest");
+  requireBase64(value.offerDigest, noctweaveCallV2.digestBytes, "Call offer digest");
   requireNonzeroFixedBase64(
     value.kemCiphertext,
-    noctweaveCallV1.kemCiphertextBytes,
+    noctweaveCallV2.kemCiphertextBytes,
     "Call ML-KEM ciphertext"
   );
   if (!Array.isArray(value.tracks) || value.tracks.length === 0 ||
-      value.tracks.length > noctweaveCallV1.maximumTracks ||
+      value.tracks.length > noctweaveCallV2.maximumTracks ||
       !Array.isArray(value.responderCandidates) ||
-      value.responderCandidates.length > noctweaveCallV1.maximumCandidates) {
-    throw new CallV1Error("invalidAnswer", "Call answer collections exceed their bounds.");
+      value.responderCandidates.length > noctweaveCallV2.maximumCandidates) {
+    throw new CallV2Error("invalidAnswer", "Call answer collections exceed their bounds.");
   }
-  const tracks = value.tracks.map(validateCallTrackSelectionV1);
-  const responderCandidates = value.responderCandidates.map(validateCallTransportCandidateV1);
+  const tracks = value.tracks.map(validateCallTrackSelectionV2);
+  const responderCandidates = value.responderCandidates.map(validateCallTransportCandidateV2);
   if (new Set(tracks.map(({ trackID }) => trackID)).size !== tracks.length ||
       new Set(responderCandidates.map(({ candidateID }) => candidateID)).size !== responderCandidates.length) {
-    throw new CallV1Error("invalidAnswer", "Call answer identifiers must be unique.");
+    throw new CallV2Error("invalidAnswer", "Call answer identifiers must be unique.");
   }
   return freezeWire({
     offerDigest: value.offerDigest,
@@ -273,12 +272,12 @@ export function validateCallAnswerV1(value) {
   });
 }
 
-export async function isCallAnswerCompatibleV1(crypto, answerValue, offerValue) {
-  const answer = validateCallAnswerV1(answerValue);
-  const offer = validateCallOfferV1(offerValue);
+export async function isCallAnswerCompatibleV2(crypto, answerValue, offerValue) {
+  const answer = validateCallAnswerV2(answerValue);
+  const offer = validateCallOfferV2(offerValue);
   if (!equalBytes(
-    requireBase64(answer.offerDigest, 32, "Call offer digest"),
-    await callOfferDigestV1(crypto, offer)
+    requireBase64(answer.offerDigest, noctweaveCallV2.digestBytes, "Call offer digest"),
+    await callOfferDigestV2(crypto, offer)
   ) || !offer.candidates.some(({ candidateID }) => candidateID === answer.selectedCandidateID)) {
     return false;
   }
@@ -288,27 +287,28 @@ export async function isCallAnswerCompatibleV1(crypto, answerValue, offerValue) 
       identifier === selection.codecIdentifier) === true);
 }
 
-export function validateCallSignalV1(value) {
+export function validateCallSignalV2(value) {
   requireExactRecord(value, [
-    "version", "callID", "senderRole", "sequence", "kind", "createdAt", "expiresAt",
+    "version", "callID", "relationshipBinding", "senderRole", "sequence", "kind", "createdAt", "expiresAt",
     "offer", "answer", "candidate", "terminationReason"
   ], [], "Call signal");
-  if (value.version !== noctweaveCallV1.version) {
-    throw new CallV1Error("invalidSignal", "Call signal version is invalid.");
+  if (value.version !== noctweaveCallV2.version) {
+    throw new CallV2Error("invalidSignal", "Call signal version is invalid.");
   }
   const callID = canonicalUUID(value.callID, "Call ID");
+  requireNonzeroFixedBase64(value.relationshipBinding, noctweaveCallV2.digestBytes, "Call relationship binding");
   const senderRole = requireEnum(value.senderRole, roles, "Call sender role");
   const sequence = requireInteger(value.sequence, "Call signal sequence", 1, maximumSafeSequence);
   const kind = requireEnum(value.kind, signalKinds, "Call signal kind");
   const createdAt = requireCanonicalTimestamp(value.createdAt, "Call signal creation time");
   const expiresAt = requireCanonicalTimestamp(value.expiresAt, "Call signal expiry time");
   const lifetime = timestampMilliseconds(expiresAt) - timestampMilliseconds(createdAt);
-  if (lifetime <= 0 || lifetime > noctweaveCallV1.maximumSignalLifetimeSeconds * 1_000) {
-    throw new CallV1Error("invalidSignal", "Call signal lifetime is invalid.");
+  if (lifetime <= 0 || lifetime > noctweaveCallV2.maximumSignalLifetimeSeconds * 1_000) {
+    throw new CallV2Error("invalidSignal", "Call signal lifetime is invalid.");
   }
-  const offer = value.offer === null ? null : validateCallOfferV1(value.offer);
-  const answer = value.answer === null ? null : validateCallAnswerV1(value.answer);
-  const candidate = value.candidate === null ? null : validateCallTransportCandidateV1(value.candidate);
+  const offer = value.offer === null ? null : validateCallOfferV2(value.offer);
+  const answer = value.answer === null ? null : validateCallAnswerV2(value.answer);
+  const candidate = value.candidate === null ? null : validateCallTransportCandidateV2(value.candidate);
   const terminationReason = value.terminationReason === null
     ? null
     : requireEnum(value.terminationReason, terminationReasons, "Call termination reason");
@@ -323,11 +323,12 @@ export function validateCallSignalV1(value) {
     (kind === "canceled" && senderRole === "initiator" && emptyPayload && terminationReason === "canceled") ||
     (kind === "ended" && emptyPayload && terminationReason !== null);
   if (!validKind) {
-    throw new CallV1Error("invalidSignal", "Call signal fields do not match its kind.");
+    throw new CallV2Error("invalidSignal", "Call signal fields do not match its kind.");
   }
   return freezeWire({
-    version: noctweaveCallV1.version,
+    version: noctweaveCallV2.version,
     callID,
+    relationshipBinding: value.relationshipBinding,
     senderRole,
     sequence,
     kind,
@@ -340,133 +341,160 @@ export function validateCallSignalV1(value) {
   });
 }
 
-export async function callSignalDigestV1(crypto, value) {
-  return cryptoSha256(crypto, canonicalJsonBytes(validateCallSignalV1(value)));
+export async function callSignalDigestV2(crypto, value) {
+  return cryptoSha384(crypto, canonicalJsonBytes(validateCallSignalV2(value)));
 }
 
-export function isCallSignalFreshV1(value, at = new Date()) {
-  const signal = validateCallSignalV1(value);
+export async function deriveCallRelationshipBindingV2(crypto, directTranscriptHash, initiatorRole) {
+  const role = requireEnum(initiatorRole, roles, "Direct v5 call initiator role");
+  const transcript = bytes(directTranscriptHash, "Direct v5 transcript hash");
+  if (transcript.byteLength !== noctweaveCallV2.digestBytes) {
+    throw new CallV2Error("relationshipBindingMismatch", "Direct v5 transcript hash must be 48 bytes.");
+  }
+  return encodeBase64(await cryptoSha384(crypto, concatBytes(
+    encoder.encode("org.noctweave.call.relationship/v2"), Uint8Array.of(0),
+    transcript, Uint8Array.of(0), encoder.encode(role)
+  )));
+}
+
+export function isCallSignalFreshV2(value, at = new Date()) {
+  const signal = validateCallSignalV2(value);
   const now = timestampMilliseconds(at instanceof Date ? swiftISODate(at) : at, "Current call time");
   return now >= timestampMilliseconds(signal.createdAt) - 30_000 &&
     now < timestampMilliseconds(signal.expiresAt);
 }
 
-export function createCallSignalEncodedContentV1(value) {
-  const signal = validateCallSignalV1(value);
+export function createCallSignalEncodedContentV2(value) {
   return createEncodedContent({
     type: standardContentTypes.callSignal,
     parameters: {},
-    payload: canonicalJsonBytes(signal),
+    payload: encodeCallSignalWireV2(value),
     fallbackText: null,
     disposition: "silent"
   });
 }
 
-export function decodeCallSignalEncodedContentV1(value) {
+export function decodeCallSignalEncodedContentV2(value) {
   const content = validateEncodedContent(value);
   if (content.type.authority !== standardContentTypes.callSignal.authority ||
       content.type.name !== standardContentTypes.callSignal.name ||
-      content.type.major !== 1 || content.disposition !== "silent") {
-    throw new CallV1Error("invalidSignal", "Encoded content is not a call-v1 signal.");
+      content.type.major !== standardContentTypes.callSignal.major ||
+      content.type.minor !== standardContentTypes.callSignal.minor ||
+      content.disposition !== "silent" || content.fallbackText !== null ||
+      Object.keys(content.parameters).length !== 0) {
+    throw new CallV2Error("invalidSignal", "Encoded content is not a call-v2 signal.");
   }
-  const payload = requireBase64(content.payload, undefined, "Call signal payload");
+  return decodeCallSignalWireV2(requireBase64(content.payload, undefined, "Call signal payload"));
+}
+
+export function encodeCallSignalWireV2(value) {
+  return canonicalJsonBytes(validateCallSignalV2(value));
+}
+
+export function decodeCallSignalWireV2(payload) {
   let parsed;
   try {
     parsed = parseExactJSON(decoder.decode(payload), { canonicalNumbers: true });
   } catch {
-    throw new CallV1Error("invalidSignal", "Call signal JSON is invalid.");
+    throw new CallV2Error("invalidSignal", "Call signal JSON is invalid.");
   }
-  const signal = validateCallSignalV1(parsed);
+  const signal = validateCallSignalV2(parsed);
   if (!equalBytes(payload, canonicalJsonBytes(signal))) {
-    throw new CallV1Error("nonCanonicalSignal", "Call signal JSON is not NCJ-1 canonical.");
+    throw new CallV2Error("nonCanonicalSignal", "Call signal JSON is not NCJ-1 canonical.");
   }
   return signal;
 }
 
-export async function createPendingCallOfferV1({
+export async function createPendingCallOfferV2({
   crypto,
   callID = globalThis.crypto?.randomUUID?.(),
+  relationshipBinding,
   tracks,
   candidates,
-  maximumDurationSeconds = noctweaveCallV1.maximumCallDurationSeconds,
+  maximumDurationSeconds = noctweaveCallV2.maximumCallDurationSeconds,
   createdAt = new Date()
 }) {
   assertKEM(crypto);
   const keypair = await crypto.generateKemKeypair();
-  const publicKey = bytes(keypair?.publicKey, "Call ML-KEM public key");
   const secretKey = bytes(keypair?.secretKey, "Call ML-KEM secret key");
-  if (publicKey.byteLength !== noctweaveCallV1.agreementPublicKeyBytes ||
-      secretKey.byteLength !== noctweaveCallV1.agreementSecretKeyBytes) {
-    throw new CallV1Error("invalidOffer", "ML-KEM-768 generated an invalid call keypair.");
+  try {
+    const publicKey = bytes(keypair?.publicKey, "Call ML-KEM public key");
+    if (publicKey.byteLength !== noctweaveCallV2.agreementPublicKeyBytes ||
+        secretKey.byteLength !== noctweaveCallV2.agreementSecretKeyBytes) {
+      throw new CallV2Error("invalidOffer", "ML-KEM-1024 generated an invalid call keypair.");
+    }
+    const offer = validateCallOfferV2({
+      initiatorAgreementPublicKey: encodeBase64(publicKey),
+      tracks,
+      candidates,
+      maximumDurationSeconds
+    });
+    const canonicalCreatedAt = requireCanonicalTimestamp(createdAt, "Call creation time");
+    const offerSignal = validateCallSignalV2({
+      version: noctweaveCallV2.version,
+      callID: canonicalUUID(callID, "Call ID", true),
+      relationshipBinding,
+      senderRole: "initiator",
+      sequence: 1,
+      kind: "offer",
+      createdAt: canonicalCreatedAt,
+      expiresAt: addWholeSeconds(canonicalCreatedAt, noctweaveCallV2.maximumSignalLifetimeSeconds),
+      offer,
+      answer: null,
+      candidate: null,
+      terminationReason: null
+    });
+    return freezeWire({
+      offerSignal,
+      agreementKey: {
+        privateKeyData: encodeBase64(secretKey),
+        publicKeyData: encodeBase64(publicKey)
+      },
+      acceptedAnswerDigest: null
+    });
+  } finally {
+    secretKey.fill(0);
   }
-  const offer = validateCallOfferV1({
-    initiatorAgreementPublicKey: encodeBase64(publicKey),
-    tracks,
-    candidates,
-    maximumDurationSeconds
-  });
-  const canonicalCreatedAt = requireCanonicalTimestamp(createdAt, "Call creation time");
-  const offerSignal = validateCallSignalV1({
-    version: 1,
-    callID: canonicalUUID(callID, "Call ID", true),
-    senderRole: "initiator",
-    sequence: 1,
-    kind: "offer",
-    createdAt: canonicalCreatedAt,
-    expiresAt: addWholeSeconds(canonicalCreatedAt, noctweaveCallV1.maximumSignalLifetimeSeconds),
-    offer,
-    answer: null,
-    candidate: null,
-    terminationReason: null
-  });
-  return freezeWire({
-    offerSignal,
-    agreementKey: {
-      privateKeyData: encodeBase64(secretKey),
-      publicKeyData: encodeBase64(publicKey)
-    },
-    acceptedAnswerDigest: null
-  });
 }
 
-export function validatePendingCallOfferV1(value) {
+export function validatePendingCallOfferV2(value) {
   requireExactRecord(value, ["offerSignal", "agreementKey", "acceptedAnswerDigest"], [], "Pending call offer");
-  const offerSignal = validateCallSignalV1(value.offerSignal);
+  const offerSignal = validateCallSignalV2(value.offerSignal);
   if (offerSignal.kind !== "offer") {
-    throw new CallV1Error("invalidOffer", "Pending call state does not contain an offer.");
+    throw new CallV2Error("invalidOffer", "Pending call state does not contain an offer.");
   }
   requireExactRecord(value.agreementKey, ["privateKeyData", "publicKeyData"], [], "Pending call keypair");
-  const privateKeyData = requireBase64(
+  requireBase64(
     value.agreementKey.privateKeyData,
-    noctweaveCallV1.agreementSecretKeyBytes,
+    noctweaveCallV2.agreementSecretKeyBytes,
     "Pending call ML-KEM private key"
-  );
+  ).fill(0);
   const publicKeyData = requireBase64(
     value.agreementKey.publicKeyData,
-    noctweaveCallV1.agreementPublicKeyBytes,
+    noctweaveCallV2.agreementPublicKeyBytes,
     "Pending call ML-KEM public key"
   );
   if (!equalBytes(publicKeyData, requireBase64(
     offerSignal.offer.initiatorAgreementPublicKey,
-    noctweaveCallV1.agreementPublicKeyBytes,
+    noctweaveCallV2.agreementPublicKeyBytes,
     "Call offer ML-KEM public key"
   ))) {
-    throw new CallV1Error("invalidOffer", "Pending call key does not match its offer.");
+    throw new CallV2Error("invalidOffer", "Pending call key does not match its offer.");
   }
   const acceptedAnswerDigest = value.acceptedAnswerDigest === null
     ? null
-    : encodeBase64(requireBase64(value.acceptedAnswerDigest, 32, "Accepted call answer digest"));
+    : encodeBase64(requireBase64(value.acceptedAnswerDigest, noctweaveCallV2.digestBytes, "Accepted call answer digest"));
   return freezeWire({
     offerSignal,
     agreementKey: {
-      privateKeyData: encodeBase64(privateKeyData),
+      privateKeyData: value.agreementKey.privateKeyData,
       publicKeyData: encodeBase64(publicKeyData)
     },
     acceptedAnswerDigest
   });
 }
 
-export async function answerCallOfferV1({
+export async function answerCallOfferV2({
   crypto,
   offerSignal: offerSignalValue,
   tracks,
@@ -476,40 +504,41 @@ export async function answerCallOfferV1({
   at = new Date()
 }) {
   assertKEM(crypto);
-  const offerSignal = validateCallSignalV1(offerSignalValue);
-  if (offerSignal.kind !== "offer" || !isCallSignalFreshV1(offerSignal, at)) {
-    throw new CallV1Error("invalidOffer", "Call offer is invalid or expired.");
+  const offerSignal = validateCallSignalV2(offerSignalValue);
+  if (offerSignal.kind !== "offer" || !isCallSignalFreshV2(offerSignal, at)) {
+    throw new CallV2Error("invalidOffer", "Call offer is invalid or expired.");
   }
   const encapsulated = await crypto.encapsulate(requireBase64(
     offerSignal.offer.initiatorAgreementPublicKey,
-    noctweaveCallV1.agreementPublicKeyBytes,
+    noctweaveCallV2.agreementPublicKeyBytes,
     "Call ML-KEM public key"
   ));
   const ciphertext = bytes(encapsulated?.ciphertext, "Call ML-KEM ciphertext");
-  const sharedSecret = new Uint8Array(bytes(encapsulated?.sharedSecret, "Call ML-KEM shared secret"));
+  const sharedSecret = bytes(encapsulated?.sharedSecret, "Call ML-KEM shared secret");
   try {
-    if (ciphertext.byteLength !== noctweaveCallV1.kemCiphertextBytes ||
-        sharedSecret.byteLength !== noctweaveCallV1.sharedSecretBytes) {
-      throw new CallV1Error("invalidAnswer", "ML-KEM-768 returned invalid call material.");
+    if (ciphertext.byteLength !== noctweaveCallV2.kemCiphertextBytes ||
+        sharedSecret.byteLength !== noctweaveCallV2.sharedSecretBytes) {
+      throw new CallV2Error("invalidAnswer", "ML-KEM-1024 returned invalid call material.");
     }
-    const answer = validateCallAnswerV1({
-      offerDigest: encodeBase64(await callOfferDigestV1(crypto, offerSignal.offer)),
+    const answer = validateCallAnswerV2({
+      offerDigest: encodeBase64(await callOfferDigestV2(crypto, offerSignal.offer)),
       kemCiphertext: encodeBase64(ciphertext),
       tracks,
       selectedCandidateID: canonicalUUID(selectedCandidateID, "Call selected candidateID", true),
       responderCandidates
     });
-    if (!await isCallAnswerCompatibleV1(crypto, answer, offerSignal.offer)) {
-      throw new CallV1Error("invalidAnswer", "Call answer does not select offered parameters.");
+    if (!await isCallAnswerCompatibleV2(crypto, answer, offerSignal.offer)) {
+      throw new CallV2Error("invalidAnswer", "Call answer does not select offered parameters.");
     }
     const createdAt = requireCanonicalTimestamp(at, "Call answer time");
     const expiresAt = earlierTimestamp(
-      addWholeSeconds(createdAt, noctweaveCallV1.maximumSignalLifetimeSeconds),
+      addWholeSeconds(createdAt, noctweaveCallV2.maximumSignalLifetimeSeconds),
       offerSignal.expiresAt
     );
-    const answerSignal = validateCallSignalV1({
-      version: 1,
+    const answerSignal = validateCallSignalV2({
+      version: noctweaveCallV2.version,
       callID: offerSignal.callID,
+      relationshipBinding: offerSignal.relationshipBinding,
       senderRole: "responder",
       sequence,
       kind: "answer",
@@ -522,7 +551,7 @@ export async function answerCallOfferV1({
     });
     return freezeWire({
       answerSignal,
-      keyMaterial: await deriveCallKeyMaterialV1({
+      keyMaterial: await deriveCallKeyMaterialV2({
         crypto,
         offerSignal,
         answerSignal,
@@ -534,37 +563,41 @@ export async function answerCallOfferV1({
   }
 }
 
-export async function acceptCallAnswerV1({ crypto, pending: pendingValue, answerSignal: answerValue, at = new Date() }) {
+export async function acceptCallAnswerV2({ crypto, pending: pendingValue, answerSignal: answerValue, at = new Date() }) {
   assertKEM(crypto);
-  const pending = validatePendingCallOfferV1(pendingValue);
-  const answerSignal = validateCallSignalV1(answerValue);
+  const pending = validatePendingCallOfferV2(pendingValue);
+  const answerSignal = validateCallSignalV2(answerValue);
   if (answerSignal.kind !== "answer" || answerSignal.callID !== pending.offerSignal.callID ||
-      !isCallSignalFreshV1(answerSignal, at) ||
-      !await isCallAnswerCompatibleV1(crypto, answerSignal.answer, pending.offerSignal.offer)) {
-    throw new CallV1Error("invalidAnswer", "Call answer is invalid, expired, or incompatible.");
+      answerSignal.relationshipBinding !== pending.offerSignal.relationshipBinding ||
+      !isCallSignalFreshV2(answerSignal, at) ||
+      !await isCallAnswerCompatibleV2(crypto, answerSignal.answer, pending.offerSignal.offer)) {
+    throw new CallV2Error("invalidAnswer", "Call answer is invalid, expired, or incompatible.");
   }
-  const answerDigest = await callSignalDigestV1(crypto, answerSignal);
+  const answerDigest = await callSignalDigestV2(crypto, answerSignal);
   if (pending.acceptedAnswerDigest !== null && !equalBytes(
-    requireBase64(pending.acceptedAnswerDigest, 32, "Accepted answer digest"),
+    requireBase64(pending.acceptedAnswerDigest, noctweaveCallV2.digestBytes, "Accepted answer digest"),
     answerDigest
   )) {
-    throw new CallV1Error("signalFork", "A competing call answer was already accepted.");
+    throw new CallV2Error("signalFork", "A competing call answer was already accepted.");
   }
+  const secretKey = requireBase64(
+    pending.agreementKey.privateKeyData, noctweaveCallV2.agreementSecretKeyBytes, "Call ML-KEM private key"
+  );
   let sharedSecret;
   try {
-    sharedSecret = new Uint8Array(await crypto.decapsulate(
-      requireBase64(answerSignal.answer.kemCiphertext, noctweaveCallV1.kemCiphertextBytes, "Call ML-KEM ciphertext"),
-      requireBase64(pending.agreementKey.privateKeyData, noctweaveCallV1.agreementSecretKeyBytes, "Call ML-KEM private key")
-    ));
-    if (sharedSecret.byteLength !== noctweaveCallV1.sharedSecretBytes) {
-      throw new CallV1Error("invalidAnswer", "ML-KEM-768 decapsulation returned invalid call material.");
+    const ciphertext = requireBase64(
+      answerSignal.answer.kemCiphertext, noctweaveCallV2.kemCiphertextBytes, "Call ML-KEM ciphertext"
+    );
+    sharedSecret = bytes(await crypto.decapsulate(ciphertext, secretKey), "Call ML-KEM shared secret");
+    if (sharedSecret.byteLength !== noctweaveCallV2.sharedSecretBytes) {
+      throw new CallV2Error("invalidAnswer", "ML-KEM-1024 decapsulation returned invalid call material.");
     }
     return freezeWire({
       pending: {
         ...pending,
         acceptedAnswerDigest: encodeBase64(answerDigest)
       },
-      keyMaterial: await deriveCallKeyMaterialV1({
+      keyMaterial: await deriveCallKeyMaterialV2({
         crypto,
         offerSignal: pending.offerSignal,
         answerSignal,
@@ -572,35 +605,37 @@ export async function acceptCallAnswerV1({ crypto, pending: pendingValue, answer
       })
     });
   } catch (error) {
-    if (error instanceof CallV1Error) throw error;
-    throw new CallV1Error("invalidAnswer", "Call ML-KEM decapsulation failed.");
+    if (error instanceof CallV2Error) throw error;
+    throw new CallV2Error("invalidAnswer", "Call ML-KEM decapsulation failed.");
   } finally {
     sharedSecret?.fill(0);
+    secretKey.fill(0);
   }
 }
 
-export async function deriveCallKeyMaterialV1({ crypto, offerSignal: offerValue, answerSignal: answerValue, sharedSecret }) {
-  const offerSignal = validateCallSignalV1(offerValue);
-  const answerSignal = validateCallSignalV1(answerValue);
+export async function deriveCallKeyMaterialV2({ crypto, offerSignal: offerValue, answerSignal: answerValue, sharedSecret }) {
+  const offerSignal = validateCallSignalV2(offerValue);
+  const answerSignal = validateCallSignalV2(answerValue);
   const secret = new Uint8Array(bytes(sharedSecret, "Call shared secret"));
   try {
-    if (secret.byteLength !== noctweaveCallV1.sharedSecretBytes || offerSignal.kind !== "offer" ||
+    if (secret.byteLength !== noctweaveCallV2.sharedSecretBytes || offerSignal.kind !== "offer" ||
         answerSignal.kind !== "answer" || offerSignal.callID !== answerSignal.callID ||
-        !await isCallAnswerCompatibleV1(crypto, answerSignal.answer, offerSignal.offer)) {
-      throw new CallV1Error("transcriptMismatch", "Call handshake transcript is invalid.");
+        offerSignal.relationshipBinding !== answerSignal.relationshipBinding ||
+        !await isCallAnswerCompatibleV2(crypto, answerSignal.answer, offerSignal.offer)) {
+      throw new CallV2Error("transcriptMismatch", "Call handshake transcript is invalid.");
     }
-    const transcriptDigest = await cryptoSha256(crypto, concatBytes(
+    const transcriptDigest = await cryptoSha384(crypto, concatBytes(
       transcriptDomain,
       Uint8Array.of(0),
       canonicalJsonBytes(offerSignal),
       Uint8Array.of(0),
       canonicalJsonBytes(answerSignal)
     ));
-    const rootKey = await cryptoHkdfSha256(crypto, {
+    const rootKey = await cryptoHkdfSha384(crypto, {
       ikm: secret,
       salt: transcriptDigest,
       info: concatBytes(rootDomain, Uint8Array.of(0), encoder.encode(offerSignal.callID)),
-      length: 32
+      length: noctweaveCallV2.rootKeyBytes
     });
     return freezeWire({
       callID: offerSignal.callID,
@@ -612,22 +647,22 @@ export async function deriveCallKeyMaterialV1({ crypto, offerSignal: offerValue,
   }
 }
 
-export function validateCallKeyMaterialV1(value) {
+export function validateCallKeyMaterialV2(value) {
   requireExactRecord(value, ["callID", "transcriptDigest", "rootKey"], [], "Call key material");
   return freezeWire({
     callID: canonicalUUID(value.callID, "Call key material ID"),
-    transcriptDigest: encodeBase64(requireBase64(value.transcriptDigest, 32, "Call transcript digest")),
-    rootKey: encodeBase64(requireBase64(value.rootKey, 32, "Call root key"))
+    transcriptDigest: encodeBase64(requireBase64(value.transcriptDigest, noctweaveCallV2.digestBytes, "Call transcript digest")),
+    rootKey: encodeBase64(requireBase64(value.rootKey, noctweaveCallV2.rootKeyBytes, "Call root key"))
   });
 }
 
-export async function callMediaKeyV1({ crypto, material: materialValue, senderRole, epoch }) {
-  const material = validateCallKeyMaterialV1(materialValue);
+export async function callMediaKeyV2({ crypto, material: materialValue, senderRole, epoch }) {
+  const material = validateCallKeyMaterialV2(materialValue);
   const role = requireEnum(senderRole, roles, "Call media sender role");
   const normalizedEpoch = requireInteger(epoch, "Call media epoch", 0, 0xffffffff);
-  return cryptoHkdfSha256(crypto, {
-    ikm: requireBase64(material.rootKey, 32, "Call root key"),
-    salt: requireBase64(material.transcriptDigest, 32, "Call transcript digest"),
+  return cryptoHkdfSha384(crypto, {
+    ikm: requireBase64(material.rootKey, noctweaveCallV2.rootKeyBytes, "Call root key"),
+    salt: requireBase64(material.transcriptDigest, noctweaveCallV2.digestBytes, "Call transcript digest"),
     info: concatBytes(
       mediaKeyDomain,
       Uint8Array.of(0),
@@ -640,11 +675,11 @@ export async function callMediaKeyV1({ crypto, material: materialValue, senderRo
   });
 }
 
-export function validateCallMediaFrameV1(value) {
+export function validateCallMediaFrameV2(value) {
   requireExactRecord(value, ["trackID", "timestamp", "flags", "payload"], [], "Call media frame");
   const payload = bytes(value.payload, "Call media payload");
-  if (payload.byteLength === 0 || payload.byteLength > noctweaveCallV1.maximumMediaPayloadBytes) {
-    throw new CallV1Error("invalidMediaFrame", "Call media payload exceeds its bounds.");
+  if (payload.byteLength === 0 || payload.byteLength > noctweaveCallV2.maximumMediaPayloadBytes) {
+    throw new CallV2Error("invalidMediaFrame", "Call media payload exceeds its bounds.");
   }
   return Object.freeze({
     trackID: requireInteger(value.trackID, "Call media trackID", 1, 0xffff),
@@ -654,21 +689,21 @@ export function validateCallMediaFrameV1(value) {
   });
 }
 
-export function validateSealedCallMediaFrameV1(value) {
+export function validateSealedCallMediaFrameV2(value) {
   requireExactRecord(value, ["version", "epoch", "sequence", "ciphertext"], [], "Sealed call media frame");
   const ciphertext = requireBase64(value.ciphertext, undefined, "Sealed call media ciphertext");
-  if (value.version !== 1 || !noctweaveCallV1.allowedSealedMediaByteCounts.includes(ciphertext.byteLength)) {
-    throw new CallV1Error("invalidMediaFrame", "Sealed call media frame is invalid.");
+  if (value.version !== noctweaveCallV2.version || !noctweaveCallV2.allowedSealedMediaByteCounts.includes(ciphertext.byteLength)) {
+    throw new CallV2Error("invalidMediaFrame", "Sealed call media frame is invalid.");
   }
   return freezeWire({
-    version: 1,
+    version: noctweaveCallV2.version,
     epoch: requireInteger(value.epoch, "Call media epoch", 0, 0xffffffff),
     sequence: requireInteger(value.sequence, "Call media sequence", 1, maximumSafeSequence),
     ciphertext: value.ciphertext
   });
 }
 
-export async function sealCallMediaFrameV1({
+export async function sealCallMediaFrameV2({
   crypto,
   frame: frameValue,
   material: materialValue,
@@ -678,27 +713,27 @@ export async function sealCallMediaFrameV1({
   targetByteCount,
   deterministicPadding
 }) {
-  const frame = validateCallMediaFrameV1(frameValue);
-  const material = validateCallKeyMaterialV1(materialValue);
+  const frame = validateCallMediaFrameV2(frameValue);
+  const material = validateCallKeyMaterialV2(materialValue);
   const role = requireEnum(senderRole, roles, "Call media sender role");
   const normalizedEpoch = requireInteger(epoch, "Call media epoch", 0, 0xffffffff);
   const normalizedSequence = requireInteger(sequence, "Call media sequence", 1, maximumSafeSequence);
   const minimum = mediaHeaderBytes + frame.payload.byteLength + gcmTagBytes;
   const sealedByteCount = targetByteCount === undefined
-    ? noctweaveCallV1.allowedSealedMediaByteCounts.find((count) => count >= minimum)
+    ? noctweaveCallV2.allowedSealedMediaByteCounts.find((count) => count >= minimum)
     : targetByteCount;
-  if (!noctweaveCallV1.allowedSealedMediaByteCounts.includes(sealedByteCount) || sealedByteCount < minimum) {
-    throw new CallV1Error("invalidMediaFrame", "Call media frame cannot fit the selected padding bucket.");
+  if (!noctweaveCallV2.allowedSealedMediaByteCounts.includes(sealedByteCount) || sealedByteCount < minimum) {
+    throw new CallV2Error("invalidMediaFrame", "Call media frame cannot fit the selected padding bucket.");
   }
   const paddingCount = sealedByteCount - gcmTagBytes - mediaHeaderBytes - frame.payload.byteLength;
   const padding = deterministicPadding === undefined
     ? await cryptoRandomBytes(crypto, paddingCount)
     : new Uint8Array(bytes(deterministicPadding, "Call deterministic padding"));
   if (padding.byteLength !== paddingCount) {
-    throw new CallV1Error("invalidMediaFrame", "Call media padding length is invalid.");
+    throw new CallV2Error("invalidMediaFrame", "Call media padding length is invalid.");
   }
   const plaintext = concatBytes(
-    Uint8Array.of(1),
+    Uint8Array.of(noctweaveCallV2.version),
     uint16Bytes(frame.trackID),
     uint64Bytes(frame.timestamp),
     Uint8Array.of(frame.flags),
@@ -707,10 +742,10 @@ export async function sealCallMediaFrameV1({
     padding
   );
   const ciphertext = bytes(await crypto.aesGcmEncrypt({
-    key: await callMediaKeyV1({ crypto, material, senderRole: role, epoch: normalizedEpoch }),
+    key: await callMediaKeyV2({ crypto, material, senderRole: role, epoch: normalizedEpoch }),
     nonce: concatBytes(uint32Bytes(normalizedEpoch), uint64Bytes(normalizedSequence)),
     plaintext,
-    additionalData: callMediaAADV1({
+    additionalData: callMediaAADV2({
       material,
       senderRole: role,
       epoch: normalizedEpoch,
@@ -719,27 +754,27 @@ export async function sealCallMediaFrameV1({
     })
   }), "Call AES-GCM output");
   if (ciphertext.byteLength !== sealedByteCount) {
-    throw new CallV1Error("invalidMediaFrame", "Call AES-GCM output length is invalid.");
+    throw new CallV2Error("invalidMediaFrame", "Call AES-GCM output length is invalid.");
   }
-  return validateSealedCallMediaFrameV1({
-    version: 1,
+  return validateSealedCallMediaFrameV2({
+    version: noctweaveCallV2.version,
     epoch: normalizedEpoch,
     sequence: normalizedSequence,
     ciphertext: encodeBase64(ciphertext)
   });
 }
 
-export async function openCallMediaFrameV1({ crypto, sealed: sealedValue, material: materialValue, senderRole }) {
-  const sealed = validateSealedCallMediaFrameV1(sealedValue);
-  const material = validateCallKeyMaterialV1(materialValue);
+export async function openCallMediaFrameV2({ crypto, sealed: sealedValue, material: materialValue, senderRole }) {
+  const sealed = validateSealedCallMediaFrameV2(sealedValue);
+  const material = validateCallKeyMaterialV2(materialValue);
   const role = requireEnum(senderRole, roles, "Call media sender role");
   let plaintext;
   try {
     plaintext = bytes(await crypto.aesGcmDecrypt({
-      key: await callMediaKeyV1({ crypto, material, senderRole: role, epoch: sealed.epoch }),
+      key: await callMediaKeyV2({ crypto, material, senderRole: role, epoch: sealed.epoch }),
       nonce: concatBytes(uint32Bytes(sealed.epoch), uint64Bytes(sealed.sequence)),
       ciphertext: requireBase64(sealed.ciphertext, undefined, "Call media ciphertext"),
-      additionalData: callMediaAADV1({
+      additionalData: callMediaAADV2({
         material,
         senderRole: role,
         epoch: sealed.epoch,
@@ -748,16 +783,16 @@ export async function openCallMediaFrameV1({ crypto, sealed: sealedValue, materi
       })
     }), "Call media plaintext");
   } catch {
-    throw new CallV1Error("authenticationFailed", "Call media authentication failed.");
+    throw new CallV2Error("authenticationFailed", "Call media authentication failed.");
   }
-  if (plaintext.byteLength < mediaHeaderBytes || plaintext[0] !== 1) {
-    throw new CallV1Error("invalidMediaFrame", "Call media plaintext header is invalid.");
+  if (plaintext.byteLength < mediaHeaderBytes || plaintext[0] !== noctweaveCallV2.version) {
+    throw new CallV2Error("invalidMediaFrame", "Call media plaintext header is invalid.");
   }
   const payloadLength = readUInt16(plaintext, 12);
   if (payloadLength <= 0 || mediaHeaderBytes + payloadLength > plaintext.byteLength) {
-    throw new CallV1Error("invalidMediaFrame", "Call media payload length is invalid.");
+    throw new CallV2Error("invalidMediaFrame", "Call media payload length is invalid.");
   }
-  return validateCallMediaFrameV1({
+  return validateCallMediaFrameV2({
     trackID: readUInt16(plaintext, 1),
     timestamp: readUInt64(plaintext, 3),
     flags: plaintext[11],
@@ -765,79 +800,93 @@ export async function openCallMediaFrameV1({ crypto, sealed: sealedValue, materi
   });
 }
 
-export class CallMediaSenderV1 {
+export class CallMediaSenderV2 {
+  #material;
+  #role;
+  #epoch;
+  #nextSequence = 1;
+
   constructor({ material, role, epoch = 0 }) {
-    this.material = validateCallKeyMaterialV1(material);
-    this.role = requireEnum(role, roles, "Call media sender role");
-    this.epoch = requireInteger(epoch, "Call media epoch", 0, 0xffffffff);
-    this.nextSequence = 1;
+    this.#material = validateCallKeyMaterialV2(material);
+    this.#role = requireEnum(role, roles, "Call media sender role");
+    this.#epoch = requireInteger(epoch, "Call media epoch", 0, 0xffffffff);
   }
 
+  get epoch() { return this.#epoch; }
+  get nextSequence() { return this.#nextSequence; }
+
   async seal({ crypto, frame, targetByteCount }) {
-    if (this.nextSequence > maximumSafeSequence) throw new CallV1Error("sequenceExhausted");
-    const sealed = await sealCallMediaFrameV1({
+    if (this.#nextSequence > maximumSafeSequence) throw new CallV2Error("sequenceExhausted");
+    const sequence = this.#nextSequence;
+    this.#nextSequence += 1;
+    return sealCallMediaFrameV2({
       crypto,
       frame,
-      material: this.material,
-      senderRole: this.role,
-      epoch: this.epoch,
-      sequence: this.nextSequence,
+      material: this.#material,
+      senderRole: this.#role,
+      epoch: this.#epoch,
+      sequence,
       targetByteCount
     });
-    this.nextSequence += 1;
-    return sealed;
   }
 
   rotateEpoch() {
-    if (this.epoch === 0xffffffff) throw new CallV1Error("sequenceExhausted");
-    this.epoch += 1;
-    this.nextSequence = 1;
+    if (this.#epoch === 0xffffffff) throw new CallV2Error("sequenceExhausted");
+    this.#epoch += 1;
+    this.#nextSequence = 1;
   }
 }
 
-export class CallMediaReceiverV1 {
+export class CallMediaReceiverV2 {
+  #material;
+  #remoteRole;
+  #highestEpoch = null;
+  #replayWindows = new Map();
+
   constructor({ material, remoteRole }) {
-    this.material = validateCallKeyMaterialV1(material);
-    this.remoteRole = requireEnum(remoteRole, roles, "Call remote role");
-    this.highestEpoch = null;
-    this.replayWindows = new Map();
+    this.#material = validateCallKeyMaterialV2(material);
+    this.#remoteRole = requireEnum(remoteRole, roles, "Call remote role");
   }
 
+  get highestEpoch() { return this.#highestEpoch; }
+
   async open({ crypto, sealed: sealedValue }) {
-    const sealed = validateSealedCallMediaFrameV1(sealedValue);
-    if (this.highestEpoch === null && sealed.epoch !== 0) throw new CallV1Error("invalidEpoch");
-    if (this.highestEpoch !== null &&
-        (sealed.epoch < Math.max(0, this.highestEpoch - 1) ||
-         sealed.epoch > Math.min(0xffffffff, this.highestEpoch + 1))) {
-      throw new CallV1Error("invalidEpoch");
-    }
-    const window = this.replayWindows.get(sealed.epoch) ?? new ReplayWindowV1();
-    if (window.contains(sealed.sequence)) throw new CallV1Error("replay");
-    const frame = await openCallMediaFrameV1({
+    const sealed = validateSealedCallMediaFrameV2(sealedValue);
+    this.#requireAllowedEpoch(sealed.epoch);
+    if (this.#replayWindows.get(sealed.epoch)?.contains(sealed.sequence)) throw new CallV2Error("replay");
+    const frame = await openCallMediaFrameV2({
       crypto,
       sealed,
-      material: this.material,
-      senderRole: this.remoteRole
+      material: this.#material,
+      senderRole: this.#remoteRole
     });
-    if (!window.insert(sealed.sequence)) throw new CallV1Error("replay");
-    this.replayWindows.set(sealed.epoch, window);
-    this.highestEpoch = Math.max(this.highestEpoch ?? sealed.epoch, sealed.epoch);
-    for (const epoch of this.replayWindows.keys()) {
-      if (epoch !== this.highestEpoch && epoch !== this.highestEpoch - 1) {
-        this.replayWindows.delete(epoch);
+    this.#requireAllowedEpoch(sealed.epoch);
+    const window = this.#replayWindows.get(sealed.epoch) ?? new ReplayWindowV2();
+    if (!window.insert(sealed.sequence)) throw new CallV2Error("replay");
+    this.#replayWindows.set(sealed.epoch, window);
+    this.#highestEpoch = Math.max(this.#highestEpoch ?? sealed.epoch, sealed.epoch);
+    for (const epoch of this.#replayWindows.keys()) {
+      if (epoch !== this.#highestEpoch && epoch !== this.#highestEpoch - 1) {
+        this.#replayWindows.delete(epoch);
       }
     }
     return frame;
   }
+
+  #requireAllowedEpoch(epoch) {
+    const minimum = this.#highestEpoch === null ? 0 : Math.max(0, this.#highestEpoch - 1);
+    const maximum = this.#highestEpoch === null ? 0 : Math.min(0xffffffff, this.#highestEpoch + 1);
+    if (epoch < minimum || epoch > maximum) throw new CallV2Error("invalidEpoch");
+  }
 }
 
-export class CallStateMachineV1 {
+export class CallStateMachineV2 {
   static async create({ crypto, offerSignal: offerValue, at = new Date() }) {
-    const offerSignal = validateCallSignalV1(offerValue);
-    if (offerSignal.kind !== "offer" || !isCallSignalFreshV1(offerSignal, at)) {
-      throw new CallV1Error("invalidOffer");
+    const offerSignal = validateCallSignalV2(offerValue);
+    if (offerSignal.kind !== "offer" || !isCallSignalFreshV2(offerSignal, at)) {
+      throw new CallV2Error("invalidOffer");
     }
-    const state = new CallStateMachineV1();
+    const state = new CallStateMachineV2();
     state.crypto = crypto;
     state.callID = offerSignal.callID;
     state.offerSignal = offerSignal;
@@ -845,40 +894,42 @@ export class CallStateMachineV1 {
     state.terminationReason = null;
     state.answerSignal = null;
     state.lastSequence = new Map([["initiator", offerSignal.sequence]]);
-    state.lastDigest = new Map([["initiator", encodeBase64(await callSignalDigestV1(crypto, offerSignal))]]);
+    state.lastDigest = new Map([["initiator", encodeBase64(await callSignalDigestV2(crypto, offerSignal))]]);
     return state;
   }
 
   async apply(signalValue, at = new Date()) {
-    const signal = validateCallSignalV1(signalValue);
-    if (signal.callID !== this.callID || !isCallSignalFreshV1(signal, at)) {
-      throw new CallV1Error("invalidSignal");
+    const signal = validateCallSignalV2(signalValue);
+    if (signal.callID !== this.callID || signal.relationshipBinding !== this.offerSignal.relationshipBinding ||
+        !isCallSignalFreshV2(signal, at)) {
+      throw new CallV2Error("invalidSignal");
     }
-    const digest = await callSignalDigestV1(this.crypto, signal);
+    const digest = await callSignalDigestV2(this.crypto, signal);
+    const selectsOfferedParameters = signal.kind === "answer" &&
+      await isCallAnswerCompatibleV2(this.crypto, signal.answer, this.offerSignal.offer);
     const priorSequence = this.lastSequence.get(signal.senderRole);
     if (priorSequence !== undefined && signal.sequence < priorSequence) return "stale";
     if (priorSequence !== undefined && signal.sequence === priorSequence) {
-      if (!equalBytes(requireBase64(this.lastDigest.get(signal.senderRole), 32), digest)) {
-        throw new CallV1Error("signalFork");
+      if (!equalBytes(requireBase64(this.lastDigest.get(signal.senderRole), noctweaveCallV2.digestBytes), digest)) {
+        throw new CallV2Error("signalFork");
       }
       return "exactReplay";
     }
     if (this.phase === "ended") return "stale";
-    if (signal.kind === "offer") throw new CallV1Error("invalidTransition");
+    if (signal.kind === "offer") throw new CallV2Error("invalidTransition");
     if (signal.kind === "ringing" && (this.phase !== "ringing" || signal.senderRole !== "responder")) {
-      throw new CallV1Error("invalidTransition");
+      throw new CallV2Error("invalidTransition");
     }
     if (signal.kind === "answer") {
-      if (this.phase !== "ringing" ||
-          !await isCallAnswerCompatibleV1(this.crypto, signal.answer, this.offerSignal.offer)) {
-        throw new CallV1Error("transcriptMismatch");
+      if (this.phase !== "ringing" || !selectsOfferedParameters) {
+        throw new CallV2Error("transcriptMismatch");
       }
       this.answerSignal = signal;
       this.phase = "connecting";
     } else if (signal.kind === "candidate" && !["ringing", "connecting", "active"].includes(this.phase)) {
-      throw new CallV1Error("invalidTransition");
+      throw new CallV2Error("invalidTransition");
     } else if (signal.kind === "connected") {
-      if (!["connecting", "active"].includes(this.phase)) throw new CallV1Error("invalidTransition");
+      if (!["connecting", "active"].includes(this.phase)) throw new CallV2Error("invalidTransition");
       this.phase = "active";
     } else if (["declined", "canceled", "ended"].includes(signal.kind)) {
       this.phase = "ended";
@@ -890,13 +941,13 @@ export class CallStateMachineV1 {
   }
 }
 
-function callMediaAADV1({ material, senderRole, epoch, sequence, sealedByteCount }) {
+function callMediaAADV2({ material, senderRole, epoch, sequence, sealedByteCount }) {
   return concatBytes(
     mediaAADDomain,
     Uint8Array.of(0),
     encoder.encode(material.callID),
     Uint8Array.of(0),
-    requireBase64(material.transcriptDigest, 32, "Call transcript digest"),
+    requireBase64(material.transcriptDigest, noctweaveCallV2.digestBytes, "Call transcript digest"),
     Uint8Array.of(0),
     encoder.encode(senderRole),
     uint32Bytes(epoch),
@@ -905,7 +956,7 @@ function callMediaAADV1({ material, senderRole, epoch, sequence, sealedByteCount
   );
 }
 
-class ReplayWindowV1 {
+class ReplayWindowV2 {
   constructor() {
     this.highest = 0;
     this.seen = new Set();
@@ -913,54 +964,78 @@ class ReplayWindowV1 {
 
   contains(sequence) {
     return sequence <= 0 ||
-      (this.highest >= noctweaveCallV1.replayWindowSize &&
-       sequence <= this.highest - noctweaveCallV1.replayWindowSize) ||
+      (this.highest >= noctweaveCallV2.replayWindowSize &&
+       sequence <= this.highest - noctweaveCallV2.replayWindowSize) ||
       this.seen.has(sequence);
   }
 
   insert(sequence) {
     if (this.contains(sequence)) return false;
     this.highest = Math.max(this.highest, sequence);
-    const floor = Math.max(0, this.highest - noctweaveCallV1.replayWindowSize);
+    const floor = Math.max(0, this.highest - noctweaveCallV2.replayWindowSize);
     this.seen = new Set([...this.seen].filter((value) => value > floor));
     this.seen.add(sequence);
     return true;
   }
 }
 
+async function cryptoSha384(crypto, data) {
+  const primitives = crypto?.webcrypto ?? crypto;
+  if (typeof primitives?.sha384 !== "function") {
+    throw new TypeError("A SHA-384 implementation is required.");
+  }
+  const digest = bytes(await primitives.sha384(data), "Call SHA-384 digest");
+  if (digest.byteLength !== noctweaveCallV2.digestBytes) {
+    throw new CallV2Error("invalidKeyMaterial", "SHA-384 returned an invalid digest length.");
+  }
+  return new Uint8Array(digest);
+}
+
+async function cryptoHkdfSha384(crypto, input) {
+  const primitives = crypto?.webcrypto ?? crypto;
+  if (typeof primitives?.hkdfSha384 !== "function") {
+    throw new TypeError("An HKDF-SHA-384 implementation is required.");
+  }
+  const key = bytes(await primitives.hkdfSha384(input), "Call HKDF-SHA-384 output");
+  if (key.byteLength !== input.length) {
+    throw new CallV2Error("invalidKeyMaterial", "HKDF-SHA-384 returned an invalid key length.");
+  }
+  return new Uint8Array(key);
+}
+
 function assertKEM(crypto) {
   if (typeof crypto?.generateKemKeypair !== "function" || typeof crypto?.encapsulate !== "function" ||
       typeof crypto?.decapsulate !== "function") {
-    throw new CallV1Error("pqcUnavailable", "ML-KEM-768 operations are required for calls.");
+    throw new CallV2Error("pqcUnavailable", "ML-KEM-1024 operations are required for calls.");
   }
   const profile = typeof crypto.profile === "function" ? crypto.profile()?.kem : null;
-  if (profile && (profile.algorithm !== "ML-KEM-768" ||
-      profile.publicKeyLength !== noctweaveCallV1.agreementPublicKeyBytes ||
-      profile.secretKeyLength !== noctweaveCallV1.agreementSecretKeyBytes ||
-      profile.ciphertextLength !== noctweaveCallV1.kemCiphertextBytes ||
-      profile.sharedSecretLength !== noctweaveCallV1.sharedSecretBytes)) {
-    throw new CallV1Error("pqcUnavailable", "The configured KEM is not the Noctweave ML-KEM-768 profile.");
+  if (!profile || profile.algorithm !== "ML-KEM-1024" ||
+      profile.publicKeyLength !== noctweaveCallV2.agreementPublicKeyBytes ||
+      profile.secretKeyLength !== noctweaveCallV2.agreementSecretKeyBytes ||
+      profile.ciphertextLength !== noctweaveCallV2.kemCiphertextBytes ||
+      profile.sharedSecretLength !== noctweaveCallV2.sharedSecretBytes) {
+    throw new CallV2Error("pqcUnavailable", "The configured KEM is not the Noctweave ML-KEM-1024 profile.");
   }
 }
 
 function boundedIdentifier(value, label, maximumBytes = 64) {
   if (typeof value !== "string" || value.length === 0 || value.trim() !== value ||
       encoder.encode(value).byteLength > maximumBytes || !identifierPattern.test(value)) {
-    throw new CallV1Error("invalidIdentifier", `${label} is outside protocol bounds.`);
+    throw new CallV2Error("invalidIdentifier", `${label} is outside protocol bounds.`);
   }
   return value;
 }
 
 function requireEnum(value, allowed, label) {
-  if (!allowed.has(value)) throw new CallV1Error("invalidEnum", `${label} is invalid.`);
+  if (!allowed.has(value)) throw new CallV2Error("invalidEnum", `${label} is invalid.`);
   return value;
 }
 
 function canonicalUUID(value, label, normalize = false) {
-  if (typeof value !== "string") throw new CallV1Error("invalidIdentifier", `${label} is invalid.`);
+  if (typeof value !== "string") throw new CallV2Error("invalidIdentifier", `${label} is invalid.`);
   const canonical = value.toUpperCase();
   if (!uuidPattern.test(canonical) || (!normalize && canonical !== value)) {
-    throw new CallV1Error("invalidIdentifier", `${label} must be a canonical uppercase UUID.`);
+    throw new CallV2Error("invalidIdentifier", `${label} must be a canonical uppercase UUID.`);
   }
   return canonical;
 }
@@ -976,7 +1051,7 @@ function earlierTimestamp(left, right) {
 function requireUInt64(value, label) {
   const bigint = typeof value === "bigint" ? value : BigInt(requireInteger(value, label, 0, maximumSafeSequence));
   if (bigint < 0n || bigint > 0xffffffffffffffffn) {
-    throw new CallV1Error("invalidMediaFrame", `${label} is outside UInt64.`);
+    throw new CallV2Error("invalidMediaFrame", `${label} is outside UInt64.`);
   }
   return bigint <= BigInt(maximumSafeSequence) ? Number(bigint) : bigint;
 }

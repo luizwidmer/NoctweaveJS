@@ -6,6 +6,8 @@ export type DesktopRelayRequest = {
   body: string;
 };
 
+export type DesktopRelayRequestScope = { requestID: string };
+
 export type DesktopRelayResponse = {
   status: number;
   contentType: string;
@@ -30,11 +32,12 @@ export type DesktopRelationshipStateScope = {
   relationshipID: string;
 };
 
+export type DesktopAttachmentExportDigest = { sha256: string; sha384?: never } | { sha256?: never; sha384: string };
+
 export type DesktopAttachmentExportAuthorization = {
   mimeType: string;
   byteCount: number;
-  sha256: string;
-};
+} & DesktopAttachmentExportDigest;
 
 export type DesktopAttachmentExportWrite = {
   token: string;
@@ -58,8 +61,12 @@ export type NoctweaveDesktopRPC = {
         params: Record<never, never>;
         response: string;
       };
+      reserveRelayFetch: {
+        params: Record<never, never>;
+        response: DesktopRelayRequestScope;
+      };
       relayFetch: {
-        params: DesktopRelayRequest;
+        params: DesktopRelayRequestScope & { request: DesktopRelayRequest };
         response: DesktopRelayResponse;
       };
       authorizeAttachmentExport: {
@@ -101,7 +108,7 @@ export type NoctweaveDesktopRPC = {
         response: { destroyed: true };
       };
     };
-    messages: Record<never, never>;
+    messages: { cancelRelayFetch: DesktopRelayRequestScope };
   }>;
   webview: RPCSchema<{
     requests: Record<never, never>;

@@ -5,11 +5,11 @@ import {
   NoctweaveCryptoSuite,
   NoctweaveOQSWasmAdapter,
   WebCryptoPrimitives,
-  createContactPairingInvitationV2,
   decodeNoctweavePairingLinkV1,
-  encodeNoctweavePairingLinkV1,
   noctweavePairingLinkV1Prefix
 } from "../src/index.js";
+import { createContactPairingInvitationV2 } from "../src/contact-pairing-v2.js";
+import { encodeNoctweavePairingLinkV1 } from "../src/pairing-link-v1.js";
 
 test("pairing link binds a validated invitation to an exact relay endpoint", async () => {
   const crypto = await testCrypto();

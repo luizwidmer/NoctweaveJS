@@ -1,9 +1,11 @@
 import type { SecurityKeyRequest, SecurityKeyResult } from "../bun/security-key-host.js";
 import Electrobun, { Electroview } from "electrobun/view";
 import type {
+  DesktopAttachmentExportDigest,
   DesktopRelayRequest,
   NoctweaveDesktopRPC
 } from "../rpc.js";
+import { createDesktopRelayFetch } from "./relay-fetch.js";
 import { installDesktopRelationshipStateAnchorFactory } from "./relationship-state-anchor.js";
 
 document.documentElement.dataset.runtime = "desktop";
@@ -29,13 +31,13 @@ declare global {
     request: (request: SecurityKeyRequest) => Promise<SecurityKeyResult>;
     cancel: () => Promise<{ cancelled: boolean }>;
   } | undefined;
-  var __noctweaveDesktopRelayFetch: ((request: DesktopRelayRequest) => Promise<Response>) | undefined;
+  var __noctweaveDesktopRelayFetch: ((request: DesktopRelayRequest, signal?: AbortSignal | null) => Promise<Response>) | undefined;
   var __noctweaveDesktopWasmBinary: Uint8Array | undefined;
   var __noctweaveDesktopExportAttachment: ((request: {
     bytes: Uint8Array;
     mimeType: string;
-    sha256: string;
-  }) => Promise<{ saved: boolean; fileName: string | null; byteCount: number }>) | undefined;
+    signal?: AbortSignal;
+  } & DesktopAttachmentExportDigest) => Promise<{ saved: boolean; fileName: string | null; byteCount: number }>) | undefined;
 }
 
 const desktopRPC = Electroview.defineRPC<NoctweaveDesktopRPC>({
@@ -55,26 +57,22 @@ await installDesktopRelationshipStateAnchorFactory({
 globalThis.__noctweaveDesktopWasmBinary = decodeBase64(
   await desktop.rpc!.request.loadPostQuantumWasm({})
 );
-globalThis.__noctweaveDesktopRelayFetch = async (request) => {
-  const response = await desktop.rpc!.request.relayFetch(request);
-  return new Response(response.body, {
-    status: response.status,
-    headers: {
-      "content-type": response.contentType,
-      "cache-control": "no-store",
-      "x-content-type-options": "nosniff"
-    }
-  });
-};
-globalThis.__noctweaveDesktopExportAttachment = async ({ bytes, mimeType, sha256 }) => {
+globalThis.__noctweaveDesktopRelayFetch = createDesktopRelayFetch({
+  reserveRelayFetch: desktop.rpc!.request.reserveRelayFetch,
+  relayFetch: desktop.rpc!.request.relayFetch,
+  cancelRelayFetch: desktop.rpc!.send.cancelRelayFetch
+});
+globalThis.__noctweaveDesktopExportAttachment = async ({ bytes, mimeType, sha256, sha384, signal }) => {
   if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) {
     throw new TypeError("Desktop attachment export bytes are invalid.");
   }
+  signal?.throwIfAborted();
   const authorization = await desktop.rpc!.request.authorizeAttachmentExport({
     mimeType,
     byteCount: bytes.byteLength,
-    sha256
+    ...(sha384 === undefined ? { sha256 } : { sha384 })
   });
+  signal?.throwIfAborted();
   if (authorization.token === null) {
     return Object.freeze({ saved: false, fileName: null, byteCount: bytes.byteLength });
   }

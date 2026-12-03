@@ -3,7 +3,28 @@ import { spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { createProtocolCapabilityManifest } from "../src/index.js";
+import {
+  EncryptedNoctweaveStore,
+  MemoryNoctweaveStore,
+  NoctweaveCryptoSuite,
+  NoctweaveOQSWasmAdapter,
+  base64,
+  createProtocolCapabilityManifest,
+  swiftISODate
+} from "../src/index.js";
+import {
+  createContactPairingInvitationV2,
+  prepareContactPairingOffererV2,
+  prepareContactPairingParticipantV2,
+  prepareContactPairingResponderV2
+} from "../src/contact-pairing-v2.js";
+import {
+  HostAnchoredBrowserApplicationVaultV2, NoctweaveBrowserMessagingServiceV2
+} from "../client/messaging-service.js";
+import { createIndexedDBBrowserAnchorStoreFactoryV2 } from "../client/browser-security-profile.js";
+import { createBrowserPersonaState } from "../src/browser-pairing-service.js";
+import { runContactPairingConformanceV2 } from "../test-support/contact-pairing-conformance.js";
+import oqsFactory from "../wasm/dist/noctweave_oqs.js";
 import { SecurityKeyFixture } from "./helpers/security-key-fixture.js";
 
 // This is an executable DOM-level production-shell test. It deliberately uses
@@ -24,6 +45,22 @@ if (!process.env.NOCTWEAVE_PRODUCTION_DOM_SMOKE_CHILD) {
     const result = await runChildSmoke("legacy-anchor");
     assert.equal(result.code, 0, result.stderr || result.stdout);
   });
+  test("the shipped browser profile loads a v4 archive and leaves restored pairing and delivery inactive", async () => {
+    const result = await runChildSmoke("v5-cutover");
+    assert.equal(result.code, 0, result.stderr || result.stdout);
+  });
+  test("the browser refuses to boot without a recognized release floor", async () => {
+    const result = await runChildSmoke("invalid-release");
+    assert.equal(result.code, 0, result.stderr || result.stdout);
+  });
+  test("the shipped application fails closed with a stale legacy release document", async () => {
+    const result = await runChildSmoke("old-release");
+    assert.equal(result.code, 0, result.stderr || result.stdout);
+  });
+  test("the shipped application refuses the generation 1 Direct v5 release document", async () => {
+    const result = await runChildSmoke("old-v5-release");
+    assert.equal(result.code, 0, result.stderr || result.stdout);
+  });
 }
 
 async function runProductionBrowserSmoke() {
@@ -31,6 +68,11 @@ async function runProductionBrowserSmoke() {
   const dom = new TestDocument([...html.matchAll(/id="([^"]+)"/gu)].map((match) => match[1]));
   const previous = installBrowserHarness(dom);
   const mode = process.env.NOCTWEAVE_PRODUCTION_DOM_SMOKE_CHILD;
+  dom.documentElement.dataset.directRelease = html.match(/data-direct-release="([^"]+)"/u)[1];
+  if (mode === "invalid-release") dom.documentElement.dataset.directRelease = "unsupported";
+  if (mode === "old-release") dom.documentElement.dataset.directRelease = "legacy-preview";
+  if (mode === "old-v5-release") dom.documentElement.dataset.directRelease = "v5-only";
+  for (const id of ["vaultCard", "appShell", "directV5Pairing", "directV5Messaging"]) dom.get(id).hidden = true;
   const keyStages = mode === "key-stages";
   if (mode === "legacy-anchor") {
     const database = new TestDatabase();
@@ -52,7 +94,18 @@ async function runProductionBrowserSmoke() {
     };
   }
   try {
+    if (mode === "v5-cutover") {
+      await assertV5Cutover(dom);
+      return;
+    }
     await import(`../client/index.js?dom-smoke=${Date.now()}`);
+    if (mode === "invalid-release" || mode === "old-release" || mode === "old-v5-release") {
+      await waitFor(() => /Unable to open Noctweave/u.test(dom.get("vaultLoading").textContent));
+      assert.equal(dom.get("unlockVault").disabled, true);
+      assert.equal(dom.get("appShell").hidden, true);
+      assert.equal(globalThis.indexedDB.databases.size, 0);
+      return;
+    }
     if (mode === "legacy-anchor") {
       await waitFor(() => /Legacy plaintext IndexedDB/u.test(dom.get("securityProfileInfo").textContent));
       assert.equal(dom.get("unlockVault").disabled, true);
@@ -65,7 +118,7 @@ async function runProductionBrowserSmoke() {
     assert.match(dom.get("onboardingRelayInfo").textContent, /verified before/i);
     assert.match(dom.get("securityProfileWarning").textContent, /rollbackable|hardened/i);
     dom.get("securityAcknowledgment").checked = true;
-    dom.get("onboardingRelay").value = "http://127.0.0.1:9340";
+    dom.get("onboardingRelay").value = "https://relay.example";
     dom.get("displayName").value = "Browser smoke persona";
     dom.get("vaultPassphrase").value = "correct horse battery staple";
     dom.get("vaultConfirmation").value = "correct horse battery staple";
@@ -73,6 +126,7 @@ async function runProductionBrowserSmoke() {
     await settle();
     assert.match(dom.get("onboardingRelayInfo").textContent, /verified/i, dom.get("vaultError").textContent);
     assert.equal(dom.get("appShell").hidden, false);
+    assert.equal(dom.get("directV4Archive").hidden, true);
     assert.equal(dom.get("personaName").textContent, "Browser smoke persona", dom.get("vaultError").textContent);
     assert.match(dom.get("relayInfo").textContent, /transport verified/i);
     assert.equal(dom.get("vaultGate").hidden, true);
@@ -119,6 +173,132 @@ async function runProductionBrowserSmoke() {
     await settle();
     restoreBrowserHarness(previous);
   }
+}
+
+async function assertV5Cutover(dom) {
+  const passphrase = "correct horse battery staple";
+  const { readErasure, verifyAnchoredIdentifiers } = await seedLegacyHistory(passphrase);
+  let relayRequests = 0;
+  let legacyWorkers = 0;
+  globalThis.fetch = async () => {
+    relayRequests += 1;
+    throw new Error("A retired relationship tried to contact the relay.");
+  };
+  globalThis.setInterval = () => { legacyWorkers += 1; };
+  await import("../client/index.js?v5-cutover");
+  await waitFor(() => /Encrypted|IndexedDB/iu.test(dom.get("securityProfileInfo").textContent));
+  // The live release gate is captured at boot, outside imported persona state.
+  dom.documentElement.dataset.directRelease = "legacy-preview";
+  dom.get("vaultPassphrase").value = passphrase;
+  await dom.get("unlockVault").click();
+  await waitFor(() => /Archived Direct v4 relationship/u.test(dom.get("selectedRelationshipState").textContent));
+  assert.equal(dom.get("appShell").hidden, false);
+  assert.equal(dom.get("directV5Pairing").hidden, false);
+  assert.equal(dom.get("directV5Messaging").hidden, false);
+  assert.equal(dom.get("directV4Archive").hidden, false);
+  assert.equal(dom.get("selectedRelationshipName").textContent, "Legacy peer");
+  assert.deepEqual(dom.get("messageList").children.map(({ children }) => children[0].textContent), ["Archived message"]);
+  assert.deepEqual(dom.get("pendingPairingList").children, []);
+  for (const id of ["createInvitation", "acceptInvitation", "pasteAndPair", "resumePairings", "startRelayVisibility",
+    "findRelayPeers", "sendMessage", "resumeOutbox", "syncMessages", "retryRouteTeardown"]) {
+    assert.equal(dom.get(id).listeners.has("click"), false, id);
+  }
+  assert.equal(dom.get("messageText").disabled, true);
+  assert.equal(dom.get("attachmentFile").disabled, true);
+  dom.dispatch("visibilitychange");
+  await settle();
+  assert.equal(relayRequests, 0);
+  assert.equal(legacyWorkers, 0);
+  await verifyAnchoredIdentifiers();
+
+  dom.get("directV5Role").value = "initiator";
+  await dom.get("directV5GenerateAuthority").click();
+  assert.equal(dom.get("directV5LocalAuthority").value.length, 3456);
+  assert.equal(dom.get("directV5PrepareEnrollment").disabled, false);
+  assert.equal(relayRequests, 0);
+  await dom.get("lockProfile").click();
+  assert.equal(dom.get("directV5Pairing").hidden, true);
+  assert.equal(dom.get("directV5Messaging").hidden, true);
+  assert.equal(dom.get("directV5LocalAuthority").value, "");
+  assert.deepEqual(dom.get("messageList").children, []);
+  dom.get("vaultPassphrase").value = passphrase;
+  await dom.get("unlockVault").click();
+  await waitFor(() => /Archived Direct v4 relationship/u.test(dom.get("selectedRelationshipState").textContent));
+  await dom.get("burnProfile").click();
+  await waitFor(() => dom.get("appShell").hidden);
+  assert.deepEqual(await readErasure(), { erased: true });
+  assert.equal(relayRequests, 0);
+}
+
+async function seedLegacyHistory(passphrase) {
+  const pqc = await NoctweaveOQSWasmAdapter.fromFactory(oqsFactory);
+  const crypto = new NoctweaveCryptoSuite({ pqc });
+  const relay = { host: "relay.example", port: 443, transport: "http", useTLS: true };
+  const createdAt = swiftISODate();
+  const expiresAt = swiftISODate(new Date(Date.parse(createdAt) + 60_000));
+  const { invitation, pending } = await createContactPairingInvitationV2({ crypto, createdAt, expiresAt });
+  const participant = (relationshipPseudonym) =>
+    prepareContactPairingParticipantV2({ crypto, pqc, relationshipPseudonym, relay, createdAt });
+  const [offerer, responder] = await Promise.all([participant("Local persona"), participant("Legacy peer")]);
+  const { offererRelationship: relationship } = await runContactPairingConformanceV2({
+    crypto, pqc, invitation, pending, offerer, responder, at: createdAt
+  });
+  const [unsentInvitation, receivedInvitation, pendingOfferer, pendingResponder] = await Promise.all([
+    createContactPairingInvitationV2({ crypto, createdAt, expiresAt }),
+    createContactPairingInvitationV2({ crypto, createdAt, expiresAt }),
+    participant("Legacy pending offerer"),
+    participant("Legacy pending responder")
+  ]);
+  const pendingPairings = await Promise.all([
+    prepareContactPairingOffererV2({ crypto, pqc, ...unsentInvitation, participant: pendingOfferer, at: createdAt }),
+    prepareContactPairingResponderV2({
+      crypto, pqc, invitation: receivedInvitation.invitation, participant: pendingResponder, at: createdAt
+    })
+  ]);
+  assert.ok(pendingPairings[1].outboundTransportFrames.length > 0);
+  const stateAnchorStoreFactory = createIndexedDBBrowserAnchorStoreFactoryV2();
+  const vault = new HostAnchoredBrowserApplicationVaultV2({ crypto, stateAnchorStoreFactory });
+  const persona = {
+    ...createBrowserPersonaState({ displayName: "Local persona" }),
+    relationships: [relationship],
+    pendingPairings
+  };
+  const { encryptedStore } = await vault.initialize({ passphrase, persona });
+  const cursor = { rawValue: base64(new Uint8Array(68).fill(1)) };
+  const legacyMessaging = new NoctweaveBrowserMessagingServiceV2({
+    crypto, pqc, store: encryptedStore, stateAnchorStoreFactory,
+    relayClientFactory: () => ({
+      enqueueOpaqueRoute: async ({ packet }) => ({ packetID: packet.packetID, acceptedCursor: cursor, highWatermark: cursor })
+    })
+  });
+  await legacyMessaging.sendText({ relationship, text: "Archived message" });
+  const runtime = await legacyMessaging.runtimeFor(relationship);
+  await runtime.prepareText({ text: "Retired queued message", clientTransactionId: globalThis.crypto.randomUUID().toUpperCase() });
+  vault.lock();
+  const relationshipID = relationship.relationshipID;
+  const anchorKey = await legacyMessaging.storageKey("monotonic-anchor", relationshipID);
+  const stateKey = await legacyMessaging.storageKey("messages", relationshipID);
+  const archiveAnchor = await stateAnchorStoreFactory({ relationshipID, anchorKey, stateKey });
+  return {
+    readErasure: () => archiveAnchor.erasureStatus({ relationshipID, anchorKey }),
+    async verifyAnchoredIdentifiers() {
+      const { persona, encryptedStore } = await vault.unlock({ passphrase });
+      try {
+        assert.deepEqual(persona.pendingPairings.map(({ role }) => role), ["offerer", "responder"]);
+        const { vaultScopeID, directV5BootstrapJournal } = await vault.loadSlot();
+        const key = `browser-direct-v5-bootstrap-journal-v1:${vaultScopeID}`;
+        const journal = await new EncryptedNoctweaveStore(
+          new MemoryNoctweaveStore([[key, directV5BootstrapJournal]]),
+          { key: await encryptedStore.encryptionKey() }
+        ).get(key);
+        assert.deepEqual(journal.legacyIdentifiers,
+          [relationshipID.toUpperCase(), pendingPairings[1].relationshipID.toUpperCase()].sort());
+        assert.deepEqual(journal.entries, []);
+      } finally {
+        vault.lock();
+      }
+    }
+  };
 }
 
 function runChildSmoke(scenario = "1") {
@@ -193,6 +373,8 @@ class TestDocument {
     if (!element) throw new Error(`Missing production DOM element: ${id}`);
     return element;
   }
+
+  getElementById(id) { return this.get(id); }
 
   querySelector(selector) {
     if (!selector.startsWith("#")) throw new Error(`Unsupported test selector: ${selector}`);

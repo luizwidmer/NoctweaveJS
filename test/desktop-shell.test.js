@@ -24,7 +24,8 @@ test("Electrobun desktop shell packages the existing client, PQ WASM, and secure
   assert.equal((config.match(/bundleCEF:\s*false/g) ?? []).length, 3);
   assert.match(main, /DesktopRelationshipStateStore/);
   assert.match(main, /startDesktopApplication/);
-  assert.match(application, /proxyRelayRequest/);
+  assert.match(application, /DesktopRelayProxy/);
+  assert.match(application, /relayProxy\.close\(\)/);
   assert.match(application, /loadPostQuantumWasm/);
   assert.match(application, /DesktopAttachmentExporter/);
   assert.match(application, /authorizeAttachmentExport/);

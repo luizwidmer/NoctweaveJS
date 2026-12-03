@@ -38,10 +38,10 @@ runCheckedBuild({
     archive, update, wrapperMetadata: metadata,
     versionEntry: posix.join(payloadResources, "version.json"),
     buildEntry: posix.join(payloadResources, "build.json"),
+    clientEntry: posix.join(payloadResources, "app", "views", "mainview", "index.html"),
     requiredEntries: [
       posix.join(payloadBundle, ...(platform === "macos" ? ["Contents", "MacOS", "launcher"] : ["bin", platform === "win" ? "launcher.exe" : "launcher"])),
       posix.join(payloadResources, "app", "bun", "index.js"),
-      posix.join(payloadResources, "app", "views", "mainview", "index.html"),
       posix.join(payloadResources, "app", "views", "mainview", "index.js"),
       ...(platform === "macos" ? [posix.join(payloadResources, "AppIcon.icns")] : []),
     ],

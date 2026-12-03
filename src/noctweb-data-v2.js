@@ -3,7 +3,6 @@ import { bytes, WebCryptoPrimitives } from "./crypto/webcrypto.js";
 import {
   concatBytes,
   cryptoRandomBytes,
-  cryptoSha256,
   requireBase64,
   requireCanonicalTimestamp,
   requireExactRecord,
@@ -13,10 +12,10 @@ import {
 import { parseExactJSON } from "./strict-json.js";
 
 const textEncoder = new TextEncoder();
-const hex64 = "[0-9a-f]{64}";
-const publisherIDPattern = new RegExp(`^nwpub1_${hex64}$`, "u");
-const databaseIDPattern = new RegExp(`^nwdb1_${hex64}$`, "u");
-const accountIDPattern = new RegExp(`^nwa1_${hex64}$`, "u");
+const hex96 = "[0-9a-f]{96}";
+const publisherIDPattern = new RegExp(`^nwpub2_${hex96}$`, "u");
+const databaseIDPattern = new RegExp(`^nwdb2_${hex96}$`, "u");
+const accountIDPattern = new RegExp(`^nwa2_${hex96}$`, "u");
 const suffixPattern = /^\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])$/u;
 const siteLabelPattern = /^(?!-)[a-z0-9-]+(?<!-)$/u;
 const collectionPattern = /^(?!-)[a-z0-9-]+(?<!-)$/u;
@@ -24,15 +23,16 @@ const recordIDPattern = /^[A-Za-z0-9._:-]+$/u;
 const readPolicies = new Set(["public", "owner", "owner-or-publisher"]);
 const writePolicies = new Set(["publisher", "owner", "owner-or-publisher"]);
 const actorKinds = new Set(["publisher", "account"]);
+const authorityCreation = Symbol("Noctweb data authority");
 
-export const noctwebDataV1 = Object.freeze({
+export const noctwebDataV2 = Object.freeze({
   module: "nw.noctweb-data",
-  version: 1,
-  publisherSignatureAlgorithm: "Ed25519",
-  accountSignatureAlgorithm: "ML-DSA-65"
+  version: 2,
+  publisherSignatureAlgorithm: "ML-DSA-87",
+  accountSignatureAlgorithm: "ML-DSA-87"
 });
 
-export const noctwebDataV1Limits = Object.freeze({
+export const noctwebDataV2Limits = Object.freeze({
   maximumCollections: 32,
   maximumCollectionNameBytes: 48,
   maximumRecordIDBytes: 96,
@@ -54,39 +54,40 @@ export const noctwebDataV1Limits = Object.freeze({
   maximumTotalDataBytes: 512 * 1_024 * 1_024,
   idempotencyKeyBytes: 32,
   nonceBytes: 32,
-  publisherPublicKeyBytes: 32,
-  publisherSignatureBytes: 64,
-  accountPublicKeyBytes: 1_952,
-  accountSecretKeyBytes: 4_032,
-  accountSignatureBytes: 3_309,
+  publisherPublicKeyBytes: 2_592,
+  publisherSecretKeyBytes: 4_896,
+  publisherSignatureBytes: 4_627,
+  accountPublicKeyBytes: 2_592,
+  accountSecretKeyBytes: 4_896,
+  accountSignatureBytes: 4_627,
   payloadKeyBytes: 32,
-  payloadKeyIDBytes: 32,
+  payloadKeyIDBytes: 48,
   payloadNonceBytes: 12
 });
 
 export async function noctwebDataPublisherID(crypto, publicKey) {
-  const key = exactBytes(publicKey, noctwebDataV1Limits.publisherPublicKeyBytes, "publisher public key");
-  return `nwpub1_${hexadecimal(await cryptoSha256(
+  const key = exactBytes(publicKey, noctwebDataV2Limits.publisherPublicKeyBytes, "publisher public key");
+  return `nwpub2_${hexadecimal(await sha384(
     crypto,
-    concatBytes(domain("org.noctweave.noctweb/publisher-id/v1"), key)
+    concatBytes(domain("org.noctweave.noctweb/publisher-id/v2"), key)
   ))}`;
 }
 
 export async function noctwebDataDatabaseID(crypto, origin) {
-  validateNoctwebDataOriginV1(origin);
-  return `nwdb1_${hexadecimal(await cryptoSha256(crypto, noctwebDataTranscriptsV1.origin(origin)))}`;
+  validateNoctwebDataOriginV2(origin);
+  return `nwdb2_${hexadecimal(await sha384(crypto, noctwebDataTranscriptsV2.origin(origin)))}`;
 }
 
 export async function noctwebDataAccountID(crypto, databaseID, publicKey) {
   validateDatabaseID(databaseID);
-  const key = exactBytes(publicKey, noctwebDataV1Limits.accountPublicKeyBytes, "account public key");
-  return `nwa1_${hexadecimal(await cryptoSha256(
+  const key = exactBytes(publicKey, noctwebDataV2Limits.accountPublicKeyBytes, "account public key");
+  return `nwa2_${hexadecimal(await sha384(
     crypto,
-    noctwebDataTranscriptsV1.accountIdentity(databaseID, key)
+    noctwebDataTranscriptsV2.accountIdentity(databaseID, key)
   ))}`;
 }
 
-export async function createNoctwebDataOriginV1({
+export async function createNoctwebDataOriginV2({
   crypto = new WebCryptoPrimitives(),
   relaySuffix,
   siteLabel,
@@ -94,57 +95,65 @@ export async function createNoctwebDataOriginV1({
 }) {
   const publicKey = exactBytes(
     publisherSigningPublicKey,
-    noctwebDataV1Limits.publisherPublicKeyBytes,
+    noctwebDataV2Limits.publisherPublicKeyBytes,
     "publisher public key"
   );
   const origin = {
-    version: 1,
+    version: 2,
     relaySuffix: validateRelaySuffix(relaySuffix),
     siteLabel: validateSiteLabel(siteLabel),
     publisherID: await noctwebDataPublisherID(crypto, publicKey),
     publisherSigningPublicKey: base64(publicKey)
   };
-  return Object.freeze(validateNoctwebDataOriginV1(origin));
+  return Object.freeze(validateNoctwebDataOriginV2(origin));
 }
 
-export class NoctwebDataPublisherAuthorityV1 {
+export class NoctwebDataPublisherAuthorityV2 {
+  #secretKey;
+
   static async generate({
-    crypto = new WebCryptoPrimitives(),
-    subtle = globalThis.crypto?.subtle,
+    crypto,
     relaySuffix,
     siteLabel
   } = {}) {
-    requireSubtle(subtle);
-    const keyPair = await subtle.generateKey({ name: "Ed25519" }, false, ["sign", "verify"]);
-    const publicKey = new Uint8Array(await subtle.exportKey("raw", keyPair.publicKey));
-    return this.create({ crypto, subtle, privateKey: keyPair.privateKey, publicKey, relaySuffix, siteLabel });
+    requireSigningCrypto(crypto);
+    const keyPair = await crypto.generateSigningKeypair();
+    try {
+      return await this.create({ crypto, keyPair, relaySuffix, siteLabel });
+    } finally {
+      keyPair.secretKey.fill(0);
+    }
   }
 
   static async create({
-    crypto = new WebCryptoPrimitives(),
-    subtle = globalThis.crypto?.subtle,
-    privateKey,
-    publicKey,
+    crypto,
+    keyPair,
     relaySuffix,
     siteLabel
   }) {
-    requireDataCrypto(crypto, true);
-    requireSubtle(subtle);
-    if (!privateKey) throw new TypeError("A non-exported Ed25519 publisher private key is required.");
-    const origin = await createNoctwebDataOriginV1({
+    requireSigningCrypto(crypto);
+    requireExactRecord(keyPair, ["publicKey", "secretKey"], [], "Noctweb publisher keypair");
+    const publicKey = new Uint8Array(exactBytes(
+      keyPair.publicKey, noctwebDataV2Limits.publisherPublicKeyBytes, "publisher public key"
+    ));
+    const secretKey = exactBytes(
+      keyPair.secretKey, noctwebDataV2Limits.publisherSecretKeyBytes, "publisher secret key"
+    );
+    const origin = await createNoctwebDataOriginV2({
       crypto,
       relaySuffix,
       siteLabel,
       publisherSigningPublicKey: publicKey
     });
-    return new NoctwebDataPublisherAuthorityV1({ crypto, subtle, privateKey, origin });
+    return new NoctwebDataPublisherAuthorityV2(authorityCreation, { crypto, secretKey, origin });
   }
 
-  constructor({ crypto, subtle, privateKey, origin }) {
+  constructor(creation, { crypto, secretKey, origin }) {
+    if (creation !== authorityCreation) throw new TypeError("Create a Noctweb publisher through its authority factory.");
     this.crypto = crypto;
-    this.subtle = subtle;
-    this.privateKey = privateKey;
     this.origin = origin;
+    this.#secretKey = new Uint8Array(secretKey);
+    Object.freeze(this);
   }
 
   async databaseID() {
@@ -156,7 +165,7 @@ export class NoctwebDataPublisherAuthorityV1 {
     const idempotency = await randomOrExact(
       this.crypto,
       idempotencyKey,
-      noctwebDataV1Limits.idempotencyKeyBytes,
+      noctwebDataV2Limits.idempotencyKeyBytes,
       "database idempotency key"
     );
     const draft = {
@@ -164,16 +173,11 @@ export class NoctwebDataPublisherAuthorityV1 {
       origin: this.origin,
       collections: normalizedCollections,
       idempotencyKey: base64(idempotency),
-      signature: base64(new Uint8Array(noctwebDataV1Limits.publisherSignatureBytes))
+      signature: base64(new Uint8Array(noctwebDataV2Limits.publisherSignatureBytes))
     };
-    const signature = new Uint8Array(await this.subtle.sign(
-      { name: "Ed25519" },
-      this.privateKey,
-      noctwebDataTranscriptsV1.createDatabase(draft)
-    ));
-    return Object.freeze(validateNoctwebDataDatabaseCreateRequestV1({
+    return Object.freeze(validateNoctwebDataDatabaseCreateRequestV2({
       ...draft,
-      signature: base64(signature)
+      signature: base64(await this.sign(noctwebDataTranscriptsV2.createDatabase(draft)))
     }));
   }
 
@@ -214,71 +218,99 @@ export class NoctwebDataPublisherAuthorityV1 {
   }
 
   async sign(message) {
-    return new Uint8Array(await this.subtle.sign({ name: "Ed25519" }, this.privateKey, message));
+    const signature = await this.crypto.sign(message, requireAuthorityKey(this.#secretKey));
+    return exactBytes(signature, noctwebDataV2Limits.publisherSignatureBytes, "ML-DSA-87 signature");
   }
 
   actor() {
     return Object.freeze({ kind: "publisher", id: this.origin.publisherID });
   }
-}
 
-export class NoctwebDataAccountAuthorityV1 {
-  static async generate({ crypto, databaseID }) {
-    requireDataCrypto(crypto, true, true);
-    validateDatabaseID(databaseID);
-    const keyPair = await crypto.generateSigningKeypair();
-    return this.create({ crypto, databaseID, keyPair });
-  }
-
-  static async create({ crypto, databaseID, keyPair }) {
-    requireDataCrypto(crypto, true, true);
-    validateDatabaseID(databaseID);
-    requireExactRecord(keyPair, ["publicKey", "secretKey"], [], "Noctweb account keypair");
-    const publicKey = exactBytes(
-      keyPair.publicKey,
-      noctwebDataV1Limits.accountPublicKeyBytes,
-      "account public key"
-    );
-    const secretKey = exactBytes(
-      keyPair.secretKey,
-      noctwebDataV1Limits.accountSecretKeyBytes,
-      "account secret key"
-    );
-    const accountID = await noctwebDataAccountID(crypto, databaseID, publicKey);
-    return new NoctwebDataAccountAuthorityV1({
-      crypto,
-      databaseID,
-      accountID,
-      publicKey: new Uint8Array(publicKey),
-      secretKey: new Uint8Array(secretKey)
+  exportKeypair() {
+    return Object.freeze({
+      publicKey: requireBase64(
+        this.origin.publisherSigningPublicKey, noctwebDataV2Limits.publisherPublicKeyBytes, "publisher public key"
+      ),
+      secretKey: new Uint8Array(requireAuthorityKey(this.#secretKey))
     });
   }
 
-  constructor({ crypto, databaseID, accountID, publicKey, secretKey }) {
+  destroy() {
+    this.#secretKey?.fill(0);
+    this.#secretKey = undefined;
+  }
+}
+
+export class NoctwebDataAccountAuthorityV2 {
+  #publicKey;
+  #secretKey;
+
+  static async generate({ crypto, databaseID }) {
+    requireSigningCrypto(crypto);
+    validateDatabaseID(databaseID);
+    const keyPair = await crypto.generateSigningKeypair();
+    try {
+      return await this.create({ crypto, databaseID, keyPair });
+    } finally {
+      keyPair.secretKey.fill(0);
+    }
+  }
+
+  static async create({ crypto, databaseID, keyPair }) {
+    requireSigningCrypto(crypto);
+    validateDatabaseID(databaseID);
+    requireExactRecord(keyPair, ["publicKey", "secretKey"], [], "Noctweb account keypair");
+    const publicKey = new Uint8Array(exactBytes(
+      keyPair.publicKey,
+      noctwebDataV2Limits.accountPublicKeyBytes,
+      "account public key"
+    ));
+    const secretKey = exactBytes(
+      keyPair.secretKey,
+      noctwebDataV2Limits.accountSecretKeyBytes,
+      "account secret key"
+    );
+    const accountID = await noctwebDataAccountID(crypto, databaseID, publicKey);
+    return new NoctwebDataAccountAuthorityV2(authorityCreation, {
+      crypto,
+      databaseID,
+      accountID,
+      publicKey,
+      secretKey
+    });
+  }
+
+  constructor(creation, { crypto, databaseID, accountID, publicKey, secretKey }) {
+    if (creation !== authorityCreation) throw new TypeError("Create a Noctweb account through its authority factory.");
     this.crypto = crypto;
     this.databaseID = databaseID;
     this.accountID = accountID;
-    this.publicKey = publicKey;
-    this.secretKey = secretKey;
+    this.#publicKey = publicKey;
+    this.#secretKey = new Uint8Array(secretKey);
+    Object.freeze(this);
+  }
+
+  get publicKey() {
+    return new Uint8Array(this.#publicKey);
   }
 
   async registrationRequest({ idempotencyKey } = {}) {
     const idempotency = await randomOrExact(
       this.crypto,
       idempotencyKey,
-      noctwebDataV1Limits.idempotencyKeyBytes,
+      noctwebDataV2Limits.idempotencyKeyBytes,
       "account registration idempotency key"
     );
     const draft = {
       databaseID: this.databaseID,
       accountID: this.accountID,
-      accountSigningPublicKey: base64(this.publicKey),
+      accountSigningPublicKey: base64(this.#publicKey),
       idempotencyKey: base64(idempotency),
-      signature: base64(new Uint8Array(noctwebDataV1Limits.accountSignatureBytes))
+      signature: base64(new Uint8Array(noctwebDataV2Limits.accountSignatureBytes))
     };
-    return Object.freeze(validateNoctwebDataAccountRegisterRequestV1({
+    return Object.freeze(validateNoctwebDataAccountRegisterRequestV2({
       ...draft,
-      signature: base64(await this.sign(noctwebDataTranscriptsV1.registerAccount(draft)))
+      signature: base64(await this.sign(noctwebDataTranscriptsV2.registerAccount(draft)))
     }));
   }
 
@@ -299,8 +331,8 @@ export class NoctwebDataAccountAuthorityV1 {
   }
 
   async sign(message) {
-    const signature = bytes(await this.crypto.sign(message, this.secretKey), "ML-DSA-65 signature");
-    return exactBytes(signature, noctwebDataV1Limits.accountSignatureBytes, "ML-DSA-65 signature");
+    const signature = await this.crypto.sign(message, requireAuthorityKey(this.#secretKey));
+    return exactBytes(signature, noctwebDataV2Limits.accountSignatureBytes, "ML-DSA-87 signature");
   }
 
   actor() {
@@ -309,30 +341,31 @@ export class NoctwebDataAccountAuthorityV1 {
 
   exportKeypair() {
     return Object.freeze({
-      publicKey: new Uint8Array(this.publicKey),
-      secretKey: new Uint8Array(this.secretKey)
+      publicKey: this.publicKey,
+      secretKey: new Uint8Array(requireAuthorityKey(this.#secretKey))
     });
   }
 
   destroy() {
-    this.secretKey.fill(0);
+    this.#secretKey?.fill(0);
+    this.#secretKey = undefined;
   }
 }
 
 /// A narrow object suitable for injection as `window.noctweb.data`. It fixes
 /// the database and collection schema at construction time, never exposes key
 /// material, and does not permit publisher-authorized writes from page code.
-export class NoctwebDataPageCapabilityV1 {
+export class NoctwebDataPageCapabilityV2 {
   static async create({ relay, account, origin, collections, encryptionKey, maxOperationsPerMinute = 60 }) {
-    if (!(account instanceof NoctwebDataAccountAuthorityV1)) {
+    if (!(account instanceof NoctwebDataAccountAuthorityV2)) {
       throw new TypeError("Noctweb page data requires a per-origin account authority.");
     }
     requirePageRelay(relay);
-    validateNoctwebDataOriginV1(origin);
+    validateNoctwebDataOriginV2(origin);
     requirePayloadCrypto(account.crypto);
     const publisherKey = requireBase64(
       origin.publisherSigningPublicKey,
-      noctwebDataV1Limits.publisherPublicKeyBytes,
+      noctwebDataV2Limits.publisherPublicKeyBytes,
       "publisher public key"
     );
     if (origin.publisherID !== await noctwebDataPublisherID(account.crypto, publisherKey)) {
@@ -347,10 +380,10 @@ export class NoctwebDataPageCapabilityV1 {
     requireInteger(maxOperationsPerMinute, "Noctweb page operation limit", 1, 600);
     const payloadKey = new Uint8Array(exactBytes(
       encryptionKey,
-      noctwebDataV1Limits.payloadKeyBytes,
+      noctwebDataV2Limits.payloadKeyBytes,
       "Noctweb page data encryption key"
     ));
-    return new NoctwebDataPageCapabilityV1({
+    return new NoctwebDataPageCapabilityV2({
       relay,
       account,
       origin: normalizedOrigin,
@@ -408,7 +441,7 @@ export class NoctwebDataPageCapabilityV1 {
 
   async list(collection, {
     afterRecordID,
-    limit = noctwebDataV1Limits.maximumPage,
+    limit = noctwebDataV2Limits.maximumPage,
     ownerScope
   } = {}) {
     this.#consumeOperation();
@@ -441,7 +474,7 @@ export class NoctwebDataPageCapabilityV1 {
     if (policy.writePolicy === "publisher") {
       throw new Error("This collection is read-only for site visitors.");
     }
-    const payload = await encryptNoctwebDataJSONV1({
+    const payload = await encryptNoctwebDataJSONV2({
       crypto: this.#account.crypto,
       key: this.#encryptionKey,
       databaseID: this.#account.databaseID,
@@ -513,10 +546,9 @@ export class NoctwebDataPageCapabilityV1 {
   }
 
   async #pageRecord(record, policy) {
-    validateNoctwebDataRecordV1(record);
-    const validProof = await verifyNoctwebDataRecordProvenanceV1({
+    validateNoctwebDataRecordV2(record);
+    const validProof = await verifyNoctwebDataRecordProvenanceV2({
       crypto: this.#account.crypto,
-      subtle: globalThis.crypto?.subtle,
       origin: this.#origin,
       record
     });
@@ -529,7 +561,7 @@ export class NoctwebDataPageCapabilityV1 {
       revision: record.revision,
       createdAt: record.createdAt,
       updatedAt: record.updatedAt,
-      value: await decryptNoctwebDataJSONV1({
+      value: await decryptNoctwebDataJSONV2({
         crypto: this.#account.crypto,
         key: this.#encryptionKey,
         record
@@ -540,7 +572,7 @@ export class NoctwebDataPageCapabilityV1 {
 
 export function encodeNoctwebDataJSON(value) {
   const encoded = canonicalJsonBytes(value);
-  if (encoded.byteLength === 0 || encoded.byteLength > noctwebDataV1Limits.maximumRecordBytes) {
+  if (encoded.byteLength === 0 || encoded.byteLength > noctwebDataV2Limits.maximumRecordBytes) {
     throw new TypeError("Noctweb data JSON exceeds the record size limit.");
   }
   return encoded;
@@ -548,13 +580,13 @@ export function encodeNoctwebDataJSON(value) {
 
 export function decodeNoctwebDataJSON(value) {
   const payload = bytes(value, "Noctweb data JSON");
-  if (payload.byteLength === 0 || payload.byteLength > noctwebDataV1Limits.maximumRecordBytes) {
+  if (payload.byteLength === 0 || payload.byteLength > noctwebDataV2Limits.maximumRecordBytes) {
     throw new TypeError("Noctweb data JSON exceeds the record size limit.");
   }
   return parseExactJSON(new TextDecoder("utf-8", { fatal: true }).decode(payload));
 }
 
-export async function encryptNoctwebDataJSONV1({
+export async function encryptNoctwebDataJSONV2({
   crypto,
   key,
   databaseID,
@@ -565,13 +597,13 @@ export async function encryptNoctwebDataJSONV1({
   value
 }) {
   requirePayloadCrypto(crypto);
-  const keyBytes = exactBytes(key, noctwebDataV1Limits.payloadKeyBytes, "Noctweb data encryption key");
-  const keyID = await cryptoSha256(
+  const keyBytes = exactBytes(key, noctwebDataV2Limits.payloadKeyBytes, "Noctweb data encryption key");
+  const keyID = await sha384(
     crypto,
-    concatBytes(domain("org.noctweave.noctweb/payload-key-id/v1"), keyBytes)
+    concatBytes(domain("org.noctweave.noctweb/payload-key-id/v2"), keyBytes)
   );
-  const nonce = await cryptoRandomBytes(crypto, noctwebDataV1Limits.payloadNonceBytes);
-  const aad = noctwebDataEncryptedPayloadAADV1({
+  const nonce = await cryptoRandomBytes(crypto, noctwebDataV2Limits.payloadNonceBytes);
+  const aad = noctwebDataEncryptedPayloadAADV2({
     databaseID,
     collection,
     recordID,
@@ -590,35 +622,35 @@ export async function encryptNoctwebDataJSONV1({
     ciphertext: base64(ciphertext),
     keyID: base64(keyID),
     nonce: base64(nonce),
-    version: 1
+    version: 2
   });
-  validateNoctwebDataEncryptedPayloadBytesV1(encoded);
+  validateNoctwebDataEncryptedPayloadBytesV2(encoded);
   return encoded;
 }
 
-export async function decryptNoctwebDataJSONV1({
+export async function decryptNoctwebDataJSONV2({
   crypto,
   key,
   record
 }) {
   requirePayloadCrypto(crypto);
-  validateNoctwebDataRecordV1(record);
-  const keyBytes = exactBytes(key, noctwebDataV1Limits.payloadKeyBytes, "Noctweb data encryption key");
-  const envelope = validateNoctwebDataEncryptedPayloadBytesV1(
+  validateNoctwebDataRecordV2(record);
+  const keyBytes = exactBytes(key, noctwebDataV2Limits.payloadKeyBytes, "Noctweb data encryption key");
+  const envelope = validateNoctwebDataEncryptedPayloadBytesV2(
     requireBase64(record.payload, undefined, "Noctweb record payload")
   );
-  const expectedKeyID = await cryptoSha256(
+  const expectedKeyID = await sha384(
     crypto,
-    concatBytes(domain("org.noctweave.noctweb/payload-key-id/v1"), keyBytes)
+    concatBytes(domain("org.noctweave.noctweb/payload-key-id/v2"), keyBytes)
   );
-  if (!equalBytes(expectedKeyID, requireBase64(envelope.keyID, 32, "Noctweb payload key ID"))) {
+  if (!equalBytes(expectedKeyID, requireBase64(envelope.keyID, noctwebDataV2Limits.payloadKeyIDBytes, "Noctweb payload key ID"))) {
     throw new Error("Noctweb payload was not encrypted for this origin key.");
   }
   const plaintext = await crypto.aesGcmDecrypt({
     key: keyBytes,
     nonce: requireBase64(envelope.nonce, 12, "Noctweb payload nonce"),
     ciphertext: requireBase64(envelope.ciphertext, undefined, "Noctweb payload ciphertext"),
-    additionalData: noctwebDataEncryptedPayloadAADV1({
+    additionalData: noctwebDataEncryptedPayloadAADV2({
       databaseID: record.databaseID,
       collection: record.collection,
       recordID: record.recordID,
@@ -630,20 +662,20 @@ export async function decryptNoctwebDataJSONV1({
   return decodeNoctwebDataJSON(plaintext);
 }
 
-export function validateNoctwebDataEncryptedPayloadBytesV1(value) {
+export function validateNoctwebDataEncryptedPayloadBytesV2(value) {
   const payload = bytes(value, "Noctweb encrypted payload");
-  if (payload.byteLength === 0 || payload.byteLength > noctwebDataV1Limits.maximumRecordBytes) {
+  if (payload.byteLength === 0 || payload.byteLength > noctwebDataV2Limits.maximumRecordBytes) {
     throw new TypeError("Noctweb encrypted payload exceeds its size bound.");
   }
   const envelope = parseExactJSON(new TextDecoder("utf-8", { fatal: true }).decode(payload));
   requireExactRecord(envelope, ["version", "algorithm", "keyID", "nonce", "ciphertext"], [], "Noctweb encrypted payload");
-  if (envelope.version !== 1 || envelope.algorithm !== "AES-256-GCM") {
+  if (envelope.version !== 2 || envelope.algorithm !== "AES-256-GCM") {
     throw new TypeError("Noctweb encrypted payload algorithm is invalid.");
   }
-  requireBase64(envelope.keyID, noctwebDataV1Limits.payloadKeyIDBytes, "Noctweb payload key ID");
-  requireBase64(envelope.nonce, noctwebDataV1Limits.payloadNonceBytes, "Noctweb payload nonce");
+  requireBase64(envelope.keyID, noctwebDataV2Limits.payloadKeyIDBytes, "Noctweb payload key ID");
+  requireBase64(envelope.nonce, noctwebDataV2Limits.payloadNonceBytes, "Noctweb payload nonce");
   const ciphertext = requireBase64(envelope.ciphertext, undefined, "Noctweb payload ciphertext");
-  if (ciphertext.byteLength <= 16 || ciphertext.byteLength > noctwebDataV1Limits.maximumRecordBytes) {
+  if (ciphertext.byteLength <= 16 || ciphertext.byteLength > noctwebDataV2Limits.maximumRecordBytes) {
     throw new TypeError("Noctweb payload ciphertext is invalid.");
   }
   if (!equalBytes(payload, canonicalJsonBytes(envelope))) {
@@ -652,34 +684,33 @@ export function validateNoctwebDataEncryptedPayloadBytesV1(value) {
   return envelope;
 }
 
-export function validateNoctwebDataRecordProvenanceV1(value) {
+export function validateNoctwebDataRecordProvenanceV2(value) {
   requireExactRecord(value, [
     "actorKind", "actorID", "actorSigningPublicKey", "authorizationNonce",
     "authorizationExpiresAt", "idempotencyKey", "expectedRevision", "signature"
   ], [], "Noctweb record provenance");
   if (!actorKinds.has(value.actorKind)) throw new TypeError("Noctweb provenance actor kind is invalid.");
   validateActorID(value.actorID, value.actorKind);
-  requireBase64(value.actorSigningPublicKey, value.actorKind === "publisher" ? 32 : 1_952, "Noctweb provenance public key");
+  requireBase64(value.actorSigningPublicKey, noctwebDataV2Limits.publisherPublicKeyBytes, "Noctweb provenance public key");
   requireBase64(value.authorizationNonce, 32, "Noctweb provenance nonce");
   requireCanonicalTimestamp(value.authorizationExpiresAt, "Noctweb provenance expiry");
   requireBase64(value.idempotencyKey, 32, "Noctweb provenance idempotency key");
   requireInteger(value.expectedRevision, "Noctweb provenance expected revision", 0, Number.MAX_SAFE_INTEGER);
-  requireBase64(value.signature, value.actorKind === "publisher" ? 64 : 3_309, "Noctweb provenance signature");
+  requireBase64(value.signature, noctwebDataV2Limits.publisherSignatureBytes, "Noctweb provenance signature");
   return value;
 }
 
-export async function verifyNoctwebDataRecordProvenanceV1({
+export async function verifyNoctwebDataRecordProvenanceV2({
   crypto,
-  subtle = globalThis.crypto?.subtle,
   origin,
   record
 }) {
-  requireDataCrypto(crypto, false);
-  validateNoctwebDataOriginV1(origin);
-  validateNoctwebDataRecordV1(record);
+  requireVerificationCrypto(crypto);
+  validateNoctwebDataOriginV2(origin);
+  validateNoctwebDataRecordV2(record);
   const originPublicKey = requireBase64(
     origin.publisherSigningPublicKey,
-    noctwebDataV1Limits.publisherPublicKeyBytes,
+    noctwebDataV2Limits.publisherPublicKeyBytes,
     "publisher public key"
   );
   if (origin.publisherID !== await noctwebDataPublisherID(crypto, originPublicKey)) return false;
@@ -687,7 +718,7 @@ export async function verifyNoctwebDataRecordProvenanceV1({
   const proof = record.provenance;
   const publicKey = requireBase64(
     proof.actorSigningPublicKey,
-    proof.actorKind === "publisher" ? 32 : 1_952,
+    noctwebDataV2Limits.publisherPublicKeyBytes,
     "Noctweb provenance public key"
   );
   if (proof.actorKind === "publisher") {
@@ -715,43 +746,35 @@ export async function verifyNoctwebDataRecordProvenanceV1({
     idempotencyKey: proof.idempotencyKey,
     authorization
   };
-  const transcript = noctwebDataTranscriptsV1.putRecord(request);
+  const transcript = noctwebDataTranscriptsV2.putRecord(request);
   const signature = requireBase64(
     proof.signature,
-    proof.actorKind === "publisher" ? 64 : 3_309,
+    noctwebDataV2Limits.publisherSignatureBytes,
     "Noctweb provenance signature"
   );
-  if (proof.actorKind === "publisher") {
-    requireSubtle(subtle);
-    const key = await subtle.importKey("raw", publicKey, { name: "Ed25519" }, false, ["verify"]);
-    return subtle.verify({ name: "Ed25519" }, key, signature, transcript);
-  }
-  if (typeof crypto?.verify !== "function") {
-    throw new TypeError("Noctweb account provenance requires ML-DSA-65 verification.");
-  }
   return Boolean(await crypto.verify(transcript, signature, publicKey));
 }
 
-export function validateNoctwebDataOriginV1(value) {
+export function validateNoctwebDataOriginV2(value) {
   requireExactRecord(
     value,
     ["version", "relaySuffix", "siteLabel", "publisherID", "publisherSigningPublicKey"],
     [],
     "Noctweb data origin"
   );
-  if (value.version !== 1) throw new TypeError("Noctweb data origin version is invalid.");
+  if (value.version !== 2) throw new TypeError("Noctweb data origin version is invalid.");
   validateRelaySuffix(value.relaySuffix);
   validateSiteLabel(value.siteLabel);
   validatePublisherID(value.publisherID);
   requireBase64(
     value.publisherSigningPublicKey,
-    noctwebDataV1Limits.publisherPublicKeyBytes,
+    noctwebDataV2Limits.publisherPublicKeyBytes,
     "Noctweb publisher public key"
   );
   return value;
 }
 
-export function validateNoctwebDataCollectionV1(value) {
+export function validateNoctwebDataCollectionV2(value) {
   requireExactRecord(value, ["name", "readPolicy", "writePolicy"], [], "Noctweb data collection");
   validateCollectionName(value.name);
   if (!readPolicies.has(value.readPolicy) || !writePolicies.has(value.writePolicy)) {
@@ -760,36 +783,36 @@ export function validateNoctwebDataCollectionV1(value) {
   return value;
 }
 
-export function validateNoctwebDataAuthorizationV1(value) {
+export function validateNoctwebDataAuthorizationV2(value) {
   requireExactRecord(value, ["actorKind", "actorID", "nonce", "expiresAt", "signature"], [], "Noctweb data authorization");
   if (!actorKinds.has(value.actorKind)) throw new TypeError("Noctweb data actor kind is invalid.");
   validateActorID(value.actorID, value.actorKind);
-  requireBase64(value.nonce, noctwebDataV1Limits.nonceBytes, "Noctweb data nonce");
+  requireBase64(value.nonce, noctwebDataV2Limits.nonceBytes, "Noctweb data nonce");
   requireCanonicalTimestamp(value.expiresAt, "Noctweb data authorization expiry");
   requireBase64(
     value.signature,
     value.actorKind === "publisher"
-      ? noctwebDataV1Limits.publisherSignatureBytes
-      : noctwebDataV1Limits.accountSignatureBytes,
+      ? noctwebDataV2Limits.publisherSignatureBytes
+      : noctwebDataV2Limits.accountSignatureBytes,
     "Noctweb data signature"
   );
   return value;
 }
 
-export function validateNoctwebDataDatabaseCreateRequestV1(value) {
+export function validateNoctwebDataDatabaseCreateRequestV2(value) {
   requireExactRecord(value, ["databaseID", "origin", "collections", "idempotencyKey", "signature"], [], "Noctweb database request");
   validateDatabaseID(value.databaseID);
-  validateNoctwebDataOriginV1(value.origin);
+  validateNoctwebDataOriginV2(value.origin);
   const normalized = normalizeCollections(value.collections);
   if (normalized.some((entry, index) => entry.name !== value.collections[index]?.name)) {
     throw new TypeError("Noctweb database collections must be sorted.");
   }
-  requireBase64(value.idempotencyKey, noctwebDataV1Limits.idempotencyKeyBytes, "Noctweb database idempotency key");
-  requireBase64(value.signature, noctwebDataV1Limits.publisherSignatureBytes, "Noctweb database signature");
+  requireBase64(value.idempotencyKey, noctwebDataV2Limits.idempotencyKeyBytes, "Noctweb database idempotency key");
+  requireBase64(value.signature, noctwebDataV2Limits.publisherSignatureBytes, "Noctweb database signature");
   return value;
 }
 
-export function validateNoctwebDataAccountRegisterRequestV1(value) {
+export function validateNoctwebDataAccountRegisterRequestV2(value) {
   requireExactRecord(
     value,
     ["databaseID", "accountID", "accountSigningPublicKey", "idempotencyKey", "signature"],
@@ -798,13 +821,13 @@ export function validateNoctwebDataAccountRegisterRequestV1(value) {
   );
   validateDatabaseID(value.databaseID);
   validateAccountID(value.accountID);
-  requireBase64(value.accountSigningPublicKey, noctwebDataV1Limits.accountPublicKeyBytes, "Noctweb account public key");
-  requireBase64(value.idempotencyKey, noctwebDataV1Limits.idempotencyKeyBytes, "Noctweb account idempotency key");
-  requireBase64(value.signature, noctwebDataV1Limits.accountSignatureBytes, "Noctweb account signature");
+  requireBase64(value.accountSigningPublicKey, noctwebDataV2Limits.accountPublicKeyBytes, "Noctweb account public key");
+  requireBase64(value.idempotencyKey, noctwebDataV2Limits.idempotencyKeyBytes, "Noctweb account idempotency key");
+  requireBase64(value.signature, noctwebDataV2Limits.accountSignatureBytes, "Noctweb account signature");
   return value;
 }
 
-export function validateNoctwebDataRecordPutRequestV1(value) {
+export function validateNoctwebDataRecordPutRequestV2(value) {
   requireExactRecord(
     value,
     ["databaseID", "collection", "recordID", "payload", "expectedRevision", "idempotencyKey", "authorization"],
@@ -816,13 +839,13 @@ export function validateNoctwebDataRecordPutRequestV1(value) {
   validateRecordID(value.recordID);
   if (value.ownerAccountID !== undefined) validateAccountID(value.ownerAccountID);
   const payload = requireBase64(value.payload, undefined, "Noctweb record payload");
-  if (payload.byteLength === 0 || payload.byteLength > noctwebDataV1Limits.maximumRecordBytes) {
+  if (payload.byteLength === 0 || payload.byteLength > noctwebDataV2Limits.maximumRecordBytes) {
     throw new TypeError("Noctweb record payload exceeds its size bound.");
   }
-  validateNoctwebDataEncryptedPayloadBytesV1(payload);
+  validateNoctwebDataEncryptedPayloadBytesV2(payload);
   requireInteger(value.expectedRevision, "Noctweb expected revision", 0, Number.MAX_SAFE_INTEGER);
-  requireBase64(value.idempotencyKey, noctwebDataV1Limits.idempotencyKeyBytes, "Noctweb record idempotency key");
-  validateNoctwebDataAuthorizationV1(value.authorization);
+  requireBase64(value.idempotencyKey, noctwebDataV2Limits.idempotencyKeyBytes, "Noctweb record idempotency key");
+  validateNoctwebDataAuthorizationV2(value.authorization);
   if (value.authorization.actorKind === "account" &&
       value.ownerAccountID !== value.authorization.actorID) {
     throw new TypeError("Noctweb account writes must name their exact owner namespace.");
@@ -830,13 +853,13 @@ export function validateNoctwebDataRecordPutRequestV1(value) {
   return value;
 }
 
-export function validateNoctwebDataRecordGetRequestV1(value) {
+export function validateNoctwebDataRecordGetRequestV2(value) {
   requireExactRecord(value, ["databaseID", "collection", "recordID"], ["ownerAccountID", "authorization"], "Noctweb record get");
   validateDatabaseID(value.databaseID);
   validateCollectionName(value.collection);
   validateRecordID(value.recordID);
   if (value.ownerAccountID !== undefined) validateAccountID(value.ownerAccountID);
-  if (value.authorization !== undefined) validateNoctwebDataAuthorizationV1(value.authorization);
+  if (value.authorization !== undefined) validateNoctwebDataAuthorizationV2(value.authorization);
   if (value.authorization?.actorKind === "account" &&
       value.ownerAccountID !== value.authorization.actorID) {
     throw new TypeError("Noctweb account reads must name their exact owner namespace.");
@@ -844,7 +867,7 @@ export function validateNoctwebDataRecordGetRequestV1(value) {
   return value;
 }
 
-export function validateNoctwebDataRecordListRequestV1(value) {
+export function validateNoctwebDataRecordListRequestV2(value) {
   requireExactRecord(
     value,
     ["databaseID", "collection", "limit"],
@@ -855,8 +878,8 @@ export function validateNoctwebDataRecordListRequestV1(value) {
   validateCollectionName(value.collection);
   if (value.afterRecordID !== undefined) validateRecordID(value.afterRecordID);
   if (value.ownerAccountID !== undefined) validateAccountID(value.ownerAccountID);
-  requireInteger(value.limit, "Noctweb record list limit", 1, noctwebDataV1Limits.maximumPage);
-  if (value.authorization !== undefined) validateNoctwebDataAuthorizationV1(value.authorization);
+  requireInteger(value.limit, "Noctweb record list limit", 1, noctwebDataV2Limits.maximumPage);
+  if (value.authorization !== undefined) validateNoctwebDataAuthorizationV2(value.authorization);
   if (value.authorization?.actorKind === "account" &&
       value.ownerAccountID !== value.authorization.actorID) {
     throw new TypeError("Noctweb account reads must name their exact owner namespace.");
@@ -864,7 +887,7 @@ export function validateNoctwebDataRecordListRequestV1(value) {
   return value;
 }
 
-export function validateNoctwebDataRecordDeleteRequestV1(value) {
+export function validateNoctwebDataRecordDeleteRequestV2(value) {
   requireExactRecord(
     value,
     ["databaseID", "collection", "recordID", "expectedRevision", "idempotencyKey", "authorization"],
@@ -876,8 +899,8 @@ export function validateNoctwebDataRecordDeleteRequestV1(value) {
   validateRecordID(value.recordID);
   if (value.ownerAccountID !== undefined) validateAccountID(value.ownerAccountID);
   requireInteger(value.expectedRevision, "Noctweb deleted revision", 1, Number.MAX_SAFE_INTEGER);
-  requireBase64(value.idempotencyKey, noctwebDataV1Limits.idempotencyKeyBytes, "Noctweb deletion idempotency key");
-  validateNoctwebDataAuthorizationV1(value.authorization);
+  requireBase64(value.idempotencyKey, noctwebDataV2Limits.idempotencyKeyBytes, "Noctweb deletion idempotency key");
+  validateNoctwebDataAuthorizationV2(value.authorization);
   if (value.authorization.actorKind === "account" &&
       value.ownerAccountID !== value.authorization.actorID) {
     throw new TypeError("Noctweb account deletions must name their exact owner namespace.");
@@ -885,14 +908,14 @@ export function validateNoctwebDataRecordDeleteRequestV1(value) {
   return value;
 }
 
-export function validateNoctwebDataDatabaseReceiptV1(value) {
+export function validateNoctwebDataDatabaseReceiptV2(value) {
   requireExactRecord(value, ["databaseID", "created"], [], "Noctweb database receipt");
   validateDatabaseID(value.databaseID);
   if (typeof value.created !== "boolean") throw new TypeError("Noctweb database receipt created flag is invalid.");
   return value;
 }
 
-export function validateNoctwebDataAccountReceiptV1(value) {
+export function validateNoctwebDataAccountReceiptV2(value) {
   requireExactRecord(value, ["databaseID", "accountID", "created"], [], "Noctweb account receipt");
   validateDatabaseID(value.databaseID);
   validateAccountID(value.accountID);
@@ -900,7 +923,7 @@ export function validateNoctwebDataAccountReceiptV1(value) {
   return value;
 }
 
-export function validateNoctwebDataRecordV1(value) {
+export function validateNoctwebDataRecordV2(value) {
   requireExactRecord(
     value,
     ["databaseID", "collection", "recordID", "payload", "revision", "createdAt", "updatedAt", "provenance"],
@@ -912,15 +935,15 @@ export function validateNoctwebDataRecordV1(value) {
   validateRecordID(value.recordID);
   if (value.ownerAccountID !== undefined) validateAccountID(value.ownerAccountID);
   const payload = requireBase64(value.payload, undefined, "Noctweb record payload");
-  if (payload.byteLength === 0 || payload.byteLength > noctwebDataV1Limits.maximumRecordBytes) {
+  if (payload.byteLength === 0 || payload.byteLength > noctwebDataV2Limits.maximumRecordBytes) {
     throw new TypeError("Noctweb record payload exceeds its size bound.");
   }
-  validateNoctwebDataEncryptedPayloadBytesV1(payload);
+  validateNoctwebDataEncryptedPayloadBytesV2(payload);
   requireInteger(value.revision, "Noctweb record revision", 1, Number.MAX_SAFE_INTEGER);
   const created = new Date(requireCanonicalTimestamp(value.createdAt, "Noctweb record creation time")).getTime();
   const updated = new Date(requireCanonicalTimestamp(value.updatedAt, "Noctweb record update time")).getTime();
   if (updated < created) throw new TypeError("Noctweb record update predates creation.");
-  validateNoctwebDataRecordProvenanceV1(value.provenance);
+  validateNoctwebDataRecordProvenanceV2(value.provenance);
   if (value.provenance.expectedRevision + 1 !== value.revision) {
     throw new TypeError("Noctweb record provenance revision is invalid.");
   }
@@ -931,12 +954,12 @@ export function validateNoctwebDataRecordV1(value) {
   return value;
 }
 
-export function validateNoctwebDataRecordListV1(value) {
+export function validateNoctwebDataRecordListV2(value) {
   requireExactRecord(value, ["records"], ["nextCursor"], "Noctweb record list");
-  if (!Array.isArray(value.records) || value.records.length > noctwebDataV1Limits.maximumPage) {
+  if (!Array.isArray(value.records) || value.records.length > noctwebDataV2Limits.maximumPage) {
     throw new TypeError("Noctweb record list exceeds its page bound.");
   }
-  value.records.forEach(validateNoctwebDataRecordV1);
+  value.records.forEach(validateNoctwebDataRecordV2);
   if (value.nextCursor !== undefined) validateRecordID(value.nextCursor);
   for (let index = 1; index < value.records.length; index += 1) {
     if (value.records[index - 1].recordID >= value.records[index].recordID) {
@@ -950,7 +973,7 @@ export function validateNoctwebDataRecordListV1(value) {
   return value;
 }
 
-export function validateNoctwebDataDeleteReceiptV1(value) {
+export function validateNoctwebDataDeleteReceiptV2(value) {
   requireExactRecord(
     value,
     ["databaseID", "collection", "recordID", "deletedRevision"],
@@ -965,24 +988,24 @@ export function validateNoctwebDataDeleteReceiptV1(value) {
   return value;
 }
 
-export const noctwebDataTranscriptsV1 = Object.freeze({
+export const noctwebDataTranscriptsV2 = Object.freeze({
   origin(origin) {
-    validateNoctwebDataOriginV1(origin);
+    validateNoctwebDataOriginV2(origin);
     return concatBytes(
-      domain("org.noctweave.noctweb/data-origin/v1"),
+      domain("org.noctweave.noctweb/data-origin/v2"),
       appendString(origin.relaySuffix),
       appendString(origin.siteLabel),
       appendString(origin.publisherID),
-      appendData(requireBase64(origin.publisherSigningPublicKey, 32, "publisher public key"))
+      appendData(requireBase64(origin.publisherSigningPublicKey, noctwebDataV2Limits.publisherPublicKeyBytes, "publisher public key"))
     );
   },
   createDatabase(request) {
-    validateNoctwebDataDatabaseCreateRequestV1(request);
+    validateNoctwebDataDatabaseCreateRequestV2(request);
     const collections = request.collections.flatMap((item) => [
       appendString(item.name), appendString(item.readPolicy), appendString(item.writePolicy)
     ]);
     return concatBytes(
-      domain("org.noctweave.noctweb/data-create/v1"),
+      domain("org.noctweave.noctweb/data-create/v2"),
       appendString(request.databaseID),
       appendData(this.origin(request.origin)),
       uint64Bytes(request.collections.length),
@@ -993,25 +1016,25 @@ export const noctwebDataTranscriptsV1 = Object.freeze({
   accountIdentity(databaseID, publicKey) {
     validateDatabaseID(databaseID);
     return concatBytes(
-      domain("org.noctweave.noctweb/account-id/v1"),
+      domain("org.noctweave.noctweb/account-id/v2"),
       appendString(databaseID),
-      appendData(exactBytes(publicKey, 1_952, "account public key"))
+      appendData(exactBytes(publicKey, noctwebDataV2Limits.accountPublicKeyBytes, "account public key"))
     );
   },
   registerAccount(request) {
-    validateNoctwebDataAccountRegisterRequestV1(request);
+    validateNoctwebDataAccountRegisterRequestV2(request);
     return concatBytes(
-      domain("org.noctweave.noctweb/account-register/v1"),
+      domain("org.noctweave.noctweb/account-register/v2"),
       appendString(request.databaseID),
       appendString(request.accountID),
-      appendData(requireBase64(request.accountSigningPublicKey, 1_952, "account public key")),
+      appendData(requireBase64(request.accountSigningPublicKey, noctwebDataV2Limits.accountPublicKeyBytes, "account public key")),
       appendData(requireBase64(request.idempotencyKey, 32, "idempotency key"))
     );
   },
   putRecord(request) {
-    validateNoctwebDataRecordPutRequestV1(request);
+    validateNoctwebDataRecordPutRequestV2(request);
     return concatBytes(
-      authorizedDomain("org.noctweave.noctweb/data-put/v1", request.authorization),
+      authorizedDomain("org.noctweave.noctweb/data-put/v2", request.authorization),
       appendString(request.databaseID), appendString(request.collection), appendString(request.recordID),
       appendOptionalString(request.ownerAccountID),
       appendData(requireBase64(request.payload, undefined, "record payload")),
@@ -1020,26 +1043,26 @@ export const noctwebDataTranscriptsV1 = Object.freeze({
     );
   },
   getRecord(request) {
-    validateNoctwebDataRecordGetRequestV1(request);
+    validateNoctwebDataRecordGetRequestV2(request);
     return concatBytes(
-      optionalAuthorizedDomain("org.noctweave.noctweb/data-get/v1", request.authorization),
+      optionalAuthorizedDomain("org.noctweave.noctweb/data-get/v2", request.authorization),
       appendString(request.databaseID), appendString(request.collection), appendString(request.recordID),
       appendOptionalString(request.ownerAccountID)
     );
   },
   listRecords(request) {
-    validateNoctwebDataRecordListRequestV1(request);
+    validateNoctwebDataRecordListRequestV2(request);
     return concatBytes(
-      optionalAuthorizedDomain("org.noctweave.noctweb/data-list/v1", request.authorization),
+      optionalAuthorizedDomain("org.noctweave.noctweb/data-list/v2", request.authorization),
       appendString(request.databaseID), appendString(request.collection),
       appendOptionalString(request.afterRecordID), appendOptionalString(request.ownerAccountID),
       uint64Bytes(request.limit)
     );
   },
   deleteRecord(request) {
-    validateNoctwebDataRecordDeleteRequestV1(request);
+    validateNoctwebDataRecordDeleteRequestV2(request);
     return concatBytes(
-      authorizedDomain("org.noctweave.noctweb/data-delete/v1", request.authorization),
+      authorizedDomain("org.noctweave.noctweb/data-delete/v2", request.authorization),
       appendString(request.databaseID), appendString(request.collection), appendString(request.recordID),
       appendOptionalString(request.ownerAccountID), uint64Bytes(request.expectedRevision),
       appendData(requireBase64(request.idempotencyKey, 32, "idempotency key"))
@@ -1052,12 +1075,12 @@ async function signMutationRequest({ authority, operation, input, databaseID }) 
     throw new TypeError("Noctweb mutation input must be an object.");
   }
   const actor = authority.actor();
-  const nonce = await cryptoRandomBytes(authority.crypto, noctwebDataV1Limits.nonceBytes);
+  const nonce = await cryptoRandomBytes(authority.crypto, noctwebDataV2Limits.nonceBytes);
   const expiresAt = authorizationExpiry(input.expiresAt);
   const idempotency = await randomOrExact(
     authority.crypto,
     input.idempotencyKey,
-    noctwebDataV1Limits.idempotencyKeyBytes,
+    noctwebDataV2Limits.idempotencyKeyBytes,
     `${operation} idempotency key`
   );
   const emptyAuthorization = {
@@ -1066,8 +1089,8 @@ async function signMutationRequest({ authority, operation, input, databaseID }) 
     nonce: base64(nonce),
     expiresAt,
     signature: base64(new Uint8Array(actor.kind === "publisher"
-      ? noctwebDataV1Limits.publisherSignatureBytes
-      : noctwebDataV1Limits.accountSignatureBytes))
+      ? noctwebDataV2Limits.publisherSignatureBytes
+      : noctwebDataV2Limits.accountSignatureBytes))
   };
   let draft;
   let transcript;
@@ -1076,7 +1099,7 @@ async function signMutationRequest({ authority, operation, input, databaseID }) 
       throw new TypeError("Noctweb records require an encrypted payload envelope.");
     }
     const payload = bytes(input.payload, "Noctweb encrypted record payload");
-    validateNoctwebDataEncryptedPayloadBytesV1(payload);
+    validateNoctwebDataEncryptedPayloadBytesV2(payload);
     draft = {
       databaseID: validateDatabaseID(databaseID),
       collection: validateCollectionName(input.collection),
@@ -1087,8 +1110,8 @@ async function signMutationRequest({ authority, operation, input, databaseID }) 
       idempotencyKey: base64(idempotency),
       authorization: emptyAuthorization
     };
-    validateNoctwebDataRecordPutRequestV1(draft);
-    transcript = noctwebDataTranscriptsV1.putRecord(draft);
+    validateNoctwebDataRecordPutRequestV2(draft);
+    transcript = noctwebDataTranscriptsV2.putRecord(draft);
   } else {
     draft = {
       databaseID: validateDatabaseID(databaseID),
@@ -1099,16 +1122,16 @@ async function signMutationRequest({ authority, operation, input, databaseID }) 
       idempotencyKey: base64(idempotency),
       authorization: emptyAuthorization
     };
-    validateNoctwebDataRecordDeleteRequestV1(draft);
-    transcript = noctwebDataTranscriptsV1.deleteRecord(draft);
+    validateNoctwebDataRecordDeleteRequestV2(draft);
+    transcript = noctwebDataTranscriptsV2.deleteRecord(draft);
   }
   const signed = {
     ...draft,
     authorization: { ...emptyAuthorization, signature: base64(await authority.sign(transcript)) }
   };
   return Object.freeze(operation === "put"
-    ? validateNoctwebDataRecordPutRequestV1(signed)
-    : validateNoctwebDataRecordDeleteRequestV1(signed));
+    ? validateNoctwebDataRecordPutRequestV2(signed)
+    : validateNoctwebDataRecordDeleteRequestV2(signed));
 }
 
 async function signReadRequest({ authority, operation, input, databaseID }) {
@@ -1116,7 +1139,7 @@ async function signReadRequest({ authority, operation, input, databaseID }) {
     throw new TypeError("Noctweb read input must be an object.");
   }
   const actor = authority.actor();
-  const nonce = await cryptoRandomBytes(authority.crypto, noctwebDataV1Limits.nonceBytes);
+  const nonce = await cryptoRandomBytes(authority.crypto, noctwebDataV2Limits.nonceBytes);
   const expiresAt = authorizationExpiry(input.expiresAt);
   const emptyAuthorization = {
     actorKind: actor.kind,
@@ -1124,8 +1147,8 @@ async function signReadRequest({ authority, operation, input, databaseID }) {
     nonce: base64(nonce),
     expiresAt,
     signature: base64(new Uint8Array(actor.kind === "publisher"
-      ? noctwebDataV1Limits.publisherSignatureBytes
-      : noctwebDataV1Limits.accountSignatureBytes))
+      ? noctwebDataV2Limits.publisherSignatureBytes
+      : noctwebDataV2Limits.accountSignatureBytes))
   };
   const draft = operation === "get" ? {
     databaseID: validateDatabaseID(databaseID),
@@ -1138,24 +1161,24 @@ async function signReadRequest({ authority, operation, input, databaseID }) {
     collection: validateCollectionName(input.collection),
     ...(input.afterRecordID === undefined ? {} : { afterRecordID: validateRecordID(input.afterRecordID) }),
     ...(input.ownerAccountID === undefined ? {} : { ownerAccountID: validateAccountID(input.ownerAccountID) }),
-    limit: requireInteger(input.limit ?? noctwebDataV1Limits.maximumPage, "Noctweb record list limit", 1, noctwebDataV1Limits.maximumPage),
+    limit: requireInteger(input.limit ?? noctwebDataV2Limits.maximumPage, "Noctweb record list limit", 1, noctwebDataV2Limits.maximumPage),
     authorization: emptyAuthorization
   };
   const transcript = operation === "get"
-    ? noctwebDataTranscriptsV1.getRecord(draft)
-    : noctwebDataTranscriptsV1.listRecords(draft);
+    ? noctwebDataTranscriptsV2.getRecord(draft)
+    : noctwebDataTranscriptsV2.listRecords(draft);
   const signed = {
     ...draft,
     authorization: { ...emptyAuthorization, signature: base64(await authority.sign(transcript)) }
   };
   return Object.freeze(operation === "get"
-    ? validateNoctwebDataRecordGetRequestV1(signed)
-    : validateNoctwebDataRecordListRequestV1(signed));
+    ? validateNoctwebDataRecordGetRequestV2(signed)
+    : validateNoctwebDataRecordListRequestV2(signed));
 }
 
 function normalizeCollections(collections) {
   if (!Array.isArray(collections) || collections.length === 0 ||
-      collections.length > noctwebDataV1Limits.maximumCollections) {
+      collections.length > noctwebDataV2Limits.maximumCollections) {
     throw new TypeError("Noctweb database must define 1 to 32 collections.");
   }
   const result = collections.map((item) => ({
@@ -1163,7 +1186,7 @@ function normalizeCollections(collections) {
     readPolicy: item.readPolicy,
     writePolicy: item.writePolicy
   })).sort((left, right) => left.name.localeCompare(right.name, "en", { sensitivity: "variant" }));
-  result.forEach(validateNoctwebDataCollectionV1);
+  result.forEach(validateNoctwebDataCollectionV2);
   if (new Set(result.map(({ name }) => name)).size !== result.length) {
     throw new TypeError("Noctweb collection names must be unique.");
   }
@@ -1171,7 +1194,7 @@ function normalizeCollections(collections) {
 }
 
 function authorizedDomain(name, authorization) {
-  validateNoctwebDataAuthorizationV1(authorization);
+  validateNoctwebDataAuthorizationV2(authorization);
   return concatBytes(
     domain(name),
     appendString(authorization.actorKind),
@@ -1189,7 +1212,7 @@ function optionalAuthorizedDomain(name, authorization) {
       uint64Bytes(timestampSeconds(authorization.expiresAt, "authorization expiry")));
 }
 
-export function noctwebDataEncryptedPayloadAADV1({
+export function noctwebDataEncryptedPayloadAADV2({
   databaseID,
   collection,
   recordID,
@@ -1198,13 +1221,13 @@ export function noctwebDataEncryptedPayloadAADV1({
   keyID
 }) {
   return concatBytes(
-    domain("org.noctweave.noctweb/encrypted-payload/v1"),
+    domain("org.noctweave.noctweb/encrypted-payload/v2"),
     appendString(validateDatabaseID(databaseID)),
     appendString(validateCollectionName(collection)),
     appendString(validateRecordID(recordID)),
     appendOptionalString(ownerAccountID === undefined ? undefined : validateAccountID(ownerAccountID)),
     uint64Bytes(requireInteger(revision, "Noctweb encrypted payload revision", 1, Number.MAX_SAFE_INTEGER)),
-    appendData(exactBytes(keyID, 32, "Noctweb payload key ID"))
+    appendData(exactBytes(keyID, noctwebDataV2Limits.payloadKeyIDBytes, "Noctweb payload key ID"))
   );
 }
 
@@ -1244,7 +1267,7 @@ function validateSiteLabel(value) {
 }
 
 function validateCollectionName(value) {
-  if (typeof value !== "string" || utf8Length(value) > noctwebDataV1Limits.maximumCollectionNameBytes ||
+  if (typeof value !== "string" || utf8Length(value) > noctwebDataV2Limits.maximumCollectionNameBytes ||
       !collectionPattern.test(value)) {
     throw new TypeError("Noctweb collection name is invalid.");
   }
@@ -1252,7 +1275,7 @@ function validateCollectionName(value) {
 }
 
 function validateRecordID(value) {
-  if (typeof value !== "string" || utf8Length(value) > noctwebDataV1Limits.maximumRecordIDBytes ||
+  if (typeof value !== "string" || utf8Length(value) > noctwebDataV2Limits.maximumRecordIDBytes ||
       !recordIDPattern.test(value)) {
     throw new TypeError("Noctweb record ID is invalid.");
   }
@@ -1300,7 +1323,7 @@ function authorizationExpiry(value) {
   if (value !== undefined) return requireCanonicalTimestamp(value, "Noctweb authorization expiry");
   const nowSeconds = Math.floor(Date.now() / 1_000);
   return swiftISODate(new Date(
-    (nowSeconds + noctwebDataV1Limits.authorizationLifetimeSeconds) * 1_000
+    (nowSeconds + noctwebDataV2Limits.authorizationLifetimeSeconds) * 1_000
   ));
 }
 
@@ -1325,13 +1348,42 @@ function equalBytes(left, right) {
   return difference === 0;
 }
 
-function requireDataCrypto(crypto, randomnessRequired, signaturesRequired = false) {
-  if (typeof crypto?.sha256 !== "function" ||
-      (randomnessRequired && typeof crypto?.randomBytes !== "function") ||
-      (signaturesRequired && (typeof crypto?.generateSigningKeypair !== "function" || typeof crypto?.sign !== "function"))) {
-    throw new TypeError("Noctweb data requires SHA-256, secure randomness, and the requested signing implementation.");
+function requireDataCrypto(crypto, randomnessRequired) {
+  if (typeof crypto?.sha384 !== "function" ||
+      (randomnessRequired && typeof crypto?.randomBytes !== "function")) {
+    throw new TypeError("Noctweb data requires SHA-384 and secure randomness for encryption and authorization.");
   }
   return crypto;
+}
+
+async function sha384(crypto, input) {
+  requireDataCrypto(crypto, false);
+  return exactBytes(await crypto.sha384(input), 48, "SHA-384 digest");
+}
+
+function requireVerificationCrypto(crypto) {
+  requireDataCrypto(crypto, false);
+  const signature = typeof crypto.profile === "function" ? crypto.profile()?.signature : undefined;
+  if (signature?.algorithm !== "ML-DSA-87" ||
+      signature.publicKeyLength !== noctwebDataV2Limits.publisherPublicKeyBytes ||
+      signature.secretKeyLength !== noctwebDataV2Limits.publisherSecretKeyBytes ||
+      signature.signatureLength !== noctwebDataV2Limits.publisherSignatureBytes ||
+      typeof crypto.verify !== "function") {
+    throw new TypeError("Noctweb data requires the ML-DSA-87 provider.");
+  }
+}
+
+function requireSigningCrypto(crypto) {
+  requireDataCrypto(crypto, true);
+  requireVerificationCrypto(crypto);
+  if (typeof crypto.generateSigningKeypair !== "function" || typeof crypto.sign !== "function") {
+    throw new TypeError("Noctweb authority requires ML-DSA-87 key generation and signing.");
+  }
+}
+
+function requireAuthorityKey(secretKey) {
+  if (!secretKey) throw new TypeError("Noctweb data authority has been destroyed.");
+  return secretKey;
 }
 
 function requirePageRelay(relay) {
@@ -1361,13 +1413,6 @@ function recordAuthorMatchesPolicy(record, policy) {
   default:
     return false;
   }
-}
-
-function requireSubtle(subtle) {
-  if (!subtle || typeof subtle.sign !== "function") {
-    throw new TypeError("WebCrypto Ed25519 support is required for publisher authority.");
-  }
-  return subtle;
 }
 
 function hexadecimal(value) {

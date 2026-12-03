@@ -4,6 +4,63 @@ const MAX_ENDPOINT_BYTES = 2 * 1024;
 const MAX_REQUEST_BYTES = 512 * 1024;
 const MAX_RESPONSE_BYTES = 1_000_000;
 const DEFAULT_TIMEOUT_MS = 15_000;
+const MAX_REQUESTS_PER_WINDOW = 128;
+
+export class DesktopRelayProxy {
+  #requests = new Map();
+  #closed = false;
+  #options;
+
+  constructor(options = {}) {
+    this.#options = options;
+  }
+
+  reserve() {
+    if (this.#closed) throw new Error("Desktop relay transport is closed.");
+    if (this.#requests.size >= MAX_REQUESTS_PER_WINDOW) {
+      throw new Error("Too many pending desktop relay requests.");
+    }
+    const requestID = crypto.randomUUID();
+    const timeout = this.#options.reservationTimeoutMs ?? DEFAULT_TIMEOUT_MS;
+    const expiresAt = performance.now() + timeout;
+    const timer = setTimeout(() => this.#requests.delete(requestID), timeout);
+    this.#requests.set(requestID, { controller: new AbortController(), timer, expiresAt, active: false });
+    return { requestID };
+  }
+
+  async fetch({ requestID, request }) {
+    const entry = this.#requests.get(requestID);
+    if (!entry || entry.active) throw new Error("Desktop relay request reservation is unavailable.");
+    if (performance.now() >= entry.expiresAt) {
+      this.cancel({ requestID });
+      throw new Error("Desktop relay request reservation is unavailable.");
+    }
+    entry.active = true;
+    clearTimeout(entry.timer);
+    try {
+      return await proxyRelayRequest(request, { ...this.#options, signal: entry.controller.signal });
+    } finally {
+      this.#requests.delete(requestID);
+    }
+  }
+
+  cancel(scope) {
+    const requestID = scope?.requestID;
+    const entry = this.#requests.get(requestID);
+    if (!entry) return;
+    if (!entry.active) {
+      clearTimeout(entry.timer);
+      this.#requests.delete(requestID);
+    }
+    entry.controller.abort();
+  }
+
+  close() {
+    this.#closed = true;
+    for (const requestID of this.#requests.keys()) this.cancel({ requestID });
+    this.#requests.clear();
+  }
+}
 
 export async function proxyRelayRequest(input, options = {}) {
   const request = validatedRequest(input);
@@ -18,17 +75,25 @@ export async function proxyRelayRequest(input, options = {}) {
   }
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  const abort = () => controller.abort();
+  const { signal } = controller;
+  const timeout = setTimeout(abort, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  const externalSignal = options.signal;
+  externalSignal?.addEventListener("abort", abort, { once: true });
   try {
+    if (externalSignal?.aborted) abort();
+    signal.throwIfAborted();
     const response = await fetchImpl(relayEndpointURL(parsed, "/relay"), {
       method: "POST",
       headers: { accept: "application/json", "accept-encoding": "identity", "content-type": "application/json" },
       body: request.body,
       decompress: false,
       redirect: "error",
-      signal: controller.signal
+      signal
     });
-    const body = await boundedResponseText(response, MAX_RESPONSE_BYTES);
+    signal.throwIfAborted();
+    const body = await boundedResponseText(response, MAX_RESPONSE_BYTES, signal);
+    signal.throwIfAborted();
     return {
       status: response.status,
       contentType: boundedContentType(response.headers.get("content-type")),
@@ -36,6 +101,7 @@ export async function proxyRelayRequest(input, options = {}) {
     };
   } finally {
     clearTimeout(timeout);
+    externalSignal?.removeEventListener("abort", abort);
   }
 }
 
@@ -56,7 +122,7 @@ function validatedRequest(input) {
   return { endpoint: endpoint.trim(), body: input.body };
 }
 
-async function boundedResponseText(response, maximumBytes) {
+async function boundedResponseText(response, maximumBytes, signal) {
   const declaredLength = Number(response.headers.get("content-length") ?? 0);
   if (Number.isFinite(declaredLength) && declaredLength > maximumBytes) {
     throw new Error("Desktop relay response exceeds the size limit.");
@@ -68,9 +134,12 @@ async function boundedResponseText(response, maximumBytes) {
   const decoder = new TextDecoder();
   let output = "";
   let total = 0;
+  const abortRead = () => { void reader.cancel().catch(() => {}); };
+  signal.addEventListener("abort", abortRead, { once: true });
   try {
     while (true) {
       const { done, value } = await reader.read();
+      signal.throwIfAborted();
       if (done) {
         output += decoder.decode();
         return output;
@@ -83,6 +152,7 @@ async function boundedResponseText(response, maximumBytes) {
       output += decoder.decode(value, { stream: true });
     }
   } finally {
+    signal.removeEventListener("abort", abortRead);
     reader.releaseLock();
   }
 }

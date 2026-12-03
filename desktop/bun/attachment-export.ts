@@ -2,21 +2,21 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open, realpath, unlink } from "node:fs/promises";
 import { basename, join } from "node:path";
+import type { DesktopAttachmentExportAuthorization } from "../rpc.js";
 
 export const maximumDesktopAttachmentExportBytes = 3 * 1024 * 1024;
-
-type AttachmentExportAuthorizationRequest = {
-  mimeType: string;
-  byteCount: number;
-  sha256: string;
-};
+const maximumDirectV5AttachmentExportBytes = 8 * 1024 * 1024;
 
 type AttachmentExportWriteRequest = {
   token: string;
   bytesBase64: string;
 };
 
-type AttachmentExportGrant = AttachmentExportAuthorizationRequest & {
+type AttachmentExportGrant = {
+  mimeType: string;
+  byteCount: number;
+  digest: string;
+  algorithm: "sha256" | "sha384";
   directory: string;
   expiresAt: number;
 };
@@ -55,7 +55,7 @@ export class DesktopAttachmentExporter {
     this.tokenFactory = tokenFactory;
   }
 
-  async authorize(request: AttachmentExportAuthorizationRequest) {
+  async authorize(request: DesktopAttachmentExportAuthorization) {
     const metadata = validateAuthorizationRequest(request);
     this.discardExpiredGrants();
     if (this.grants.size >= maximumOutstandingGrants) {
@@ -102,15 +102,15 @@ export class DesktopAttachmentExporter {
 
     const bytes = decodeCanonicalBase64(
       request.bytesBase64,
-      maximumDesktopAttachmentExportBytes,
+      grant.byteCount,
       "Attachment export bytes"
     );
     try {
       if (bytes.byteLength !== grant.byteCount) {
         throw new Error("Attachment export byte count does not match its authorization.");
       }
-      const digest = createHash("sha256").update(bytes).digest("base64");
-      if (digest !== grant.sha256) {
+      const digest = createHash(grant.algorithm).update(bytes).digest("base64");
+      if (digest !== grant.digest) {
         throw new Error("Attachment export digest does not match its authorization.");
       }
 
@@ -144,20 +144,29 @@ export class DesktopAttachmentExporter {
   }
 }
 
-function validateAuthorizationRequest(value: AttachmentExportAuthorizationRequest) {
-  if (!value || typeof value !== "object" ||
-      !hasExactKeys(value, ["byteCount", "mimeType", "sha256"]) ||
-      !Number.isSafeInteger(value.byteCount) || value.byteCount < 1 ||
-      value.byteCount > maximumDesktopAttachmentExportBytes) {
+function validateAuthorizationRequest(value: DesktopAttachmentExportAuthorization) {
+  if (!value || typeof value !== "object") throw new TypeError("Attachment export metadata is invalid.");
+  const algorithm = Object.hasOwn(value, "sha384") ? "sha384" : "sha256";
+  if (!hasExactKeys(value, ["byteCount", "mimeType", algorithm])) {
+    throw new TypeError("Attachment export metadata is invalid.");
+  }
+  const byteLimit = algorithm === "sha384" ? maximumDirectV5AttachmentExportBytes : maximumDesktopAttachmentExportBytes;
+  if (!Number.isSafeInteger(value.byteCount) || value.byteCount < 1 || value.byteCount > byteLimit) {
     throw new TypeError("Attachment export metadata has an invalid byte count.");
   }
   const mimeType = canonicalMIME(value.mimeType);
-  const digest = decodeCanonicalBase64(value.sha256, 32, "Attachment export digest");
-  digest.fill(0);
+  const digest = value[algorithm];
+  const digestLength = algorithm === "sha384" ? 48 : 32;
+  if (typeof digest !== "string") throw new TypeError("Attachment export digest is invalid.");
+  const decoded = decodeCanonicalBase64(digest, digestLength, "Attachment export digest");
+  const valid = decoded.byteLength === digestLength;
+  decoded.fill(0);
+  if (!valid) throw new TypeError("Attachment export digest is invalid.");
   return Object.freeze({
     mimeType,
     byteCount: value.byteCount,
-    sha256: value.sha256
+    algorithm,
+    digest
   });
 }
 
@@ -189,8 +198,7 @@ function decodeCanonicalBase64(
   label: string
 ): Uint8Array<ArrayBuffer> {
   if (typeof value !== "string" || value.length === 0 ||
-      value.length > Math.ceil(maximumBytes / 3) * 4 ||
-      !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u.test(value)) {
+      value.length > Math.ceil(maximumBytes / 3) * 4) {
     throw new TypeError(`${label} is invalid.`);
   }
   const decoded = Buffer.from(value, "base64");

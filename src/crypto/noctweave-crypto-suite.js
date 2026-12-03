@@ -27,6 +27,10 @@ export class NoctweaveCryptoSuite {
     return this.webcrypto.sha256(data);
   }
 
+  sha384(data) {
+    return this.webcrypto.sha384(data);
+  }
+
   hkdfSha256(input) {
     return this.webcrypto.hkdfSha256(input);
   }

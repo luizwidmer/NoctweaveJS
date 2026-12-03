@@ -8,21 +8,24 @@ import {
   NoctweaveOQSWasmAdapter,
   WebCryptoPrimitives,
   base64,
-  createContactPairingInvitationV2,
   createOpaqueReceiveRouteV2,
   createProtocolCapabilityManifest,
   decodeContactPairingInvitationV2,
-  encodeContactPairingInvitationV2,
-  prepareContactPairingParticipantV2,
   swiftISODate,
   teardownOpaqueReceiveRouteV2
 } from "../src/index.js";
+import {
+  createContactPairingInvitationV2,
+  encodeContactPairingInvitationV2,
+  prepareContactPairingParticipantV2
+} from "../src/contact-pairing-v2.js";
 import {
   BrowserMessagingAvailabilityError,
   NoctweaveBrowserMessagingServiceV2,
   browserMessageTimelineV2,
   browserMessagingAttachmentMaximumBytes,
   browserMessagingAttachmentStatus,
+  createBrowserV4ArchiveReader,
   describeBrowserRelationshipAvailabilityV2
 } from "../client/messaging-service.js";
 import { runContactPairingConformanceV2 } from "../test-support/contact-pairing-conformance.js";
@@ -60,6 +63,53 @@ test("browser service sends through the durable runtime and stores only encrypte
   assert.equal(aliceSafetyNumber.display, bobSafetyNumber.display);
   assert.match(aliceSafetyNumber.display, /^\d{5}( \d{5}){11}$/);
   assert.equal(aliceSafetyNumber.display.includes(fixture.alice.localIdentity.signingFingerprint), false);
+});
+
+test("browser v4 archive reads the existing host anchor and exposes only committed history", async () => {
+  const fixture = await pairedFixture();
+  const backend = new MemoryNoctweaveStore();
+  const anchor = new TestRelationshipAnchorStore();
+  anchor.encryptedStateStoreBackend = backend;
+  const store = encryptedStore(new MemoryNoctweaveStore(), 46);
+  let relayCalls = 0;
+  let readable = true;
+  let revokeDuringLoad = false;
+  const stateAnchorStoreFactory = async () => anchor;
+  const service = new NoctweaveBrowserMessagingServiceV2({
+    crypto: fixture.crypto, pqc: fixture.pqc, store, stateAnchorStoreFactory,
+    relayClientFactory: () => ({
+      enqueueOpaqueRoute: async ({ packet }) => enqueueReceipt(packet, ++relayCalls)
+    })
+  });
+  await service.sendText({ relationship: fixture.alice, text: "accepted before cutover" });
+  const live = await service.runtimeFor(fixture.alice);
+  await live.prepareText({ text: "retired unsent draft", clientTransactionId: "00000000-0000-4000-8000-000000000005" });
+  const liveRelayCalls = relayCalls;
+  const committed = structuredClone({ anchors: anchor.records, records: backend.records });
+  const load = anchor.load.bind(anchor);
+  anchor.load = async (request) => {
+    const result = await load(request);
+    if (revokeDuringLoad) readable = false;
+    return result;
+  };
+  const archiveOptions = {
+    crypto: fixture.crypto, pqc: { verify: fixture.pqc.verify.bind(fixture.pqc) }, store, stateAnchorStoreFactory,
+    assertUsable() { if (!readable) throw new Error("Vault lease revoked"); }
+  };
+  const archive = createBrowserV4ArchiveReader(archiveOptions);
+  assert.deepEqual(Object.keys(archive).sort(), ["readArchive", "readArchivedAttachment"]);
+  const { timeline } = await archive.readArchive(fixture.alice);
+  assert.deepEqual(timeline.map(({ text }) => text), ["accepted before cutover"]);
+  assert.equal(timeline[0].direction, "outbound");
+  const emptyAnchor = new TestRelationshipAnchorStore();
+  const emptyArchive = createBrowserV4ArchiveReader({ ...archiveOptions, stateAnchorStoreFactory: async () => emptyAnchor });
+  assert.deepEqual(await emptyArchive.readArchive(fixture.alice), { timeline: [] });
+  assert.equal(emptyAnchor.records.size, 0);
+  revokeDuringLoad = true;
+  await assert.rejects(() => archive.readArchive(fixture.alice), /Vault lease revoked/);
+  await assert.rejects(() => archive.readArchive(fixture.alice), /Vault lease revoked/);
+  assert.equal(relayCalls, liveRelayCalls);
+  assert.deepEqual({ anchors: anchor.records, records: backend.records }, committed);
 });
 
 test("route blocking persists an exact encrypted teardown before I/O and retries after restart", async () => {

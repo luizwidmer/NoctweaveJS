@@ -2,36 +2,42 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
-  CallMediaReceiverV1,
-  CallMediaSenderV1,
-  CallStateMachineV1,
-  CallV1Error,
+  CallMediaReceiverV2,
+  CallMediaSenderV2,
+  CallStateMachineV2,
+  CallV2Error,
+  NoctweaveCryptoSuite,
+  NoctweaveOQSWasmAdapter,
   WebCryptoPrimitives,
-  acceptCallAnswerV1,
-  answerCallOfferV1,
+  acceptCallAnswerV2,
+  answerCallOfferV2,
   base64,
-  callCodecV1,
-  callMediaKeyV1,
-  callOfferDigestV1,
-  createCallSignalEncodedContentV1,
+  callCodecV2,
+  callMediaKeyV2,
+  callOfferDigestV2,
+  createCallSignalEncodedContentV2,
   createEncodedContent,
-  createPendingCallOfferV1,
+  createPendingCallOfferV2,
   createProtocolCapabilityManifest,
-  decodeCallSignalEncodedContentV1,
-  deriveCallKeyMaterialV1,
-  enableCallV1,
-  noctweaveCallV1,
-  openCallMediaFrameV1,
-  sealCallMediaFrameV1,
+  decodeCallSignalEncodedContentV2,
+  deriveCallKeyMaterialV2,
+  deriveCallRelationshipBindingV2,
+  enableCallV2,
+  noctweaveCallV2,
+  openCallMediaFrameV2,
+  sealCallMediaFrameV2,
   standardContentTypes,
-  supportsCallV1,
-  validateCallAnswerV1,
-  validateCallOfferV1,
-  validateCallSignalV1
+  supportsCallV2,
+  validateCallAnswerV2,
+  validateCallOfferV2,
+  validateCallSignalV2,
+  validateSealedCallMediaFrameV2
 } from "../src/index.js";
+import createOQSWasm from "../wasm/dist/noctweave_oqs.js";
+import { directV5SessionFixture } from "./helpers/direct-v5-session-fixture.js";
 
 const vector = JSON.parse(readFileSync(
-  new URL("./fixtures/protocol/call_v1.json", import.meta.url),
+  new URL("./fixtures/protocol/call_v2.json", import.meta.url),
   "utf8"
 ));
 
@@ -39,18 +45,19 @@ const callID = "7D5A399D-D3B1-487A-9BDD-2D2F04B93476";
 const candidateID = "2566A7F0-E735-4E4A-B0EB-2AF080EAA024";
 const createdAt = "2031-02-27T13:46:40Z";
 const answerAt = "2031-02-27T13:46:41Z";
+const relationshipBinding = base64(new Uint8Array(48).fill(0x35));
 
-test("call-v1 performs ML-KEM setup and exchanges fixed-bucket media", async () => {
+test("call-v2 performs ML-KEM setup and exchanges fixed-bucket media", async () => {
   const crypto = testCrypto();
   const pending = await pendingOffer(crypto);
-  const responder = await answerCallOfferV1({
+  const responder = await answerCallOfferV2({
     crypto,
     offerSignal: pending.offerSignal,
     tracks: [{ trackID: 1, codecIdentifier: "opus" }],
     selectedCandidateID: candidateID,
     at: answerAt
   });
-  const initiator = await acceptCallAnswerV1({
+  const initiator = await acceptCallAnswerV2({
     crypto,
     pending,
     answerSignal: responder.answerSignal,
@@ -58,7 +65,7 @@ test("call-v1 performs ML-KEM setup and exchanges fixed-bucket media", async () 
   });
 
   assert.deepEqual(initiator.keyMaterial, responder.keyMaterial);
-  assert.equal(Buffer.from(initiator.keyMaterial.rootKey, "base64").byteLength, 32);
+  assert.equal(Buffer.from(initiator.keyMaterial.rootKey, "base64").byteLength, noctweaveCallV2.rootKeyBytes);
 
   const frame = {
     trackID: 1,
@@ -66,11 +73,11 @@ test("call-v1 performs ML-KEM setup and exchanges fixed-bucket media", async () 
     flags: 0,
     payload: new TextEncoder().encode("authenticated audio")
   };
-  const sender = new CallMediaSenderV1({
+  const sender = new CallMediaSenderV2({
     material: initiator.keyMaterial,
     role: "initiator"
   });
-  const receiver = new CallMediaReceiverV1({
+  const receiver = new CallMediaReceiverV2({
     material: responder.keyMaterial,
     remoteRole: "initiator"
   });
@@ -83,13 +90,16 @@ test("call-v1 performs ML-KEM setup and exchanges fixed-bucket media", async () 
   assert.deepEqual(opened.payload, frame.payload);
   await assert.rejects(
     () => receiver.open({ crypto, sealed }),
-    (error) => error instanceof CallV1Error && error.code === "replay"
+    (error) => error instanceof CallV2Error && error.code === "replay"
   );
 });
 
-test("call-v1 matches the shared Swift canonical KDF and media vector", async () => {
+test("call-v2 matches the shared Swift canonical KDF and media vector", async () => {
   const crypto = new WebCryptoPrimitives();
-  const offer = validateCallOfferV1({
+  assert.equal(await deriveCallRelationshipBindingV2(
+    crypto, Buffer.from(vector.directTranscriptHashBase64, "base64"), vector.initiatorDirectRole
+  ), vector.relationshipBindingBase64);
+  const offer = validateCallOfferV2({
     initiatorAgreementPublicKey: base64(
       new Uint8Array(vector.offerPublicKeyBytes).fill(vector.offerPublicKeyRepeatedByte)
     ),
@@ -97,7 +107,7 @@ test("call-v1 matches the shared Swift canonical KDF and media vector", async ()
       trackID: 1,
       mediaKind: "audio",
       direction: "sendReceive",
-      codecs: [callCodecV1.opus]
+      codecs: [callCodecV2.opus]
     }],
     candidates: [{
       candidateID: vector.candidateID,
@@ -108,9 +118,10 @@ test("call-v1 matches the shared Swift canonical KDF and media vector", async ()
     }],
     maximumDurationSeconds: 14_400
   });
-  const offerSignal = validateCallSignalV1({
-    version: 1,
+  const offerSignal = validateCallSignalV2({
+    version: 2,
     callID: vector.callID,
+    relationshipBinding: vector.relationshipBindingBase64,
     senderRole: "initiator",
     sequence: 1,
     kind: "offer",
@@ -121,9 +132,9 @@ test("call-v1 matches the shared Swift canonical KDF and media vector", async ()
     candidate: null,
     terminationReason: null
   });
-  const offerDigest = await callOfferDigestV1(crypto, offer);
+  const offerDigest = await callOfferDigestV2(crypto, offer);
   assert.equal(base64(offerDigest), vector.expectedOfferDigestBase64);
-  const answer = validateCallAnswerV1({
+  const answer = validateCallAnswerV2({
     offerDigest: base64(offerDigest),
     kemCiphertext: base64(
       new Uint8Array(vector.kemCiphertextBytes).fill(vector.kemCiphertextRepeatedByte)
@@ -132,9 +143,10 @@ test("call-v1 matches the shared Swift canonical KDF and media vector", async ()
     selectedCandidateID: vector.candidateID,
     responderCandidates: []
   });
-  const answerSignal = validateCallSignalV1({
-    version: 1,
+  const answerSignal = validateCallSignalV2({
+    version: 2,
     callID: vector.callID,
+    relationshipBinding: vector.relationshipBindingBase64,
     senderRole: "responder",
     sequence: 1,
     kind: "answer",
@@ -145,7 +157,7 @@ test("call-v1 matches the shared Swift canonical KDF and media vector", async ()
     candidate: null,
     terminationReason: null
   });
-  const material = await deriveCallKeyMaterialV1({
+  const material = await deriveCallKeyMaterialV2({
     crypto,
     offerSignal,
     answerSignal,
@@ -153,13 +165,13 @@ test("call-v1 matches the shared Swift canonical KDF and media vector", async ()
   });
   assert.equal(material.transcriptDigest, vector.expectedTranscriptDigestBase64);
   assert.equal(material.rootKey, vector.expectedRootKeyBase64);
-  assert.equal(base64(await callMediaKeyV1({
+  assert.equal(base64(await callMediaKeyV2({
     crypto,
     material,
     senderRole: "initiator",
     epoch: 0
   })), vector.expectedInitiatorMediaKeyEpoch0Base64);
-  const sealed = await sealCallMediaFrameV1({
+  const sealed = await sealCallMediaFrameV2({
     crypto,
     frame: {
       trackID: vector.mediaFrame.trackID,
@@ -177,11 +189,11 @@ test("call-v1 matches the shared Swift canonical KDF and media vector", async ()
   assert.equal(sealed.ciphertext, vector.mediaFrame.expectedCiphertextBase64);
 });
 
-test("call-v1 rejects media tampering and the wrong sender direction", async () => {
+test("call-v2 rejects media tampering and the wrong sender direction", async () => {
   const crypto = testCrypto();
   const material = fixedMaterial();
   const frame = { trackID: 1, timestamp: 20, flags: 0, payload: Uint8Array.of(1, 2, 3) };
-  const sealed = await sealCallMediaFrameV1({
+  const sealed = await sealCallMediaFrameV2({
     crypto,
     frame,
     material,
@@ -197,34 +209,35 @@ test("call-v1 rejects media tampering and the wrong sender direction", async () 
   corrupted.ciphertext = ciphertext.toString("base64");
 
   await assert.rejects(
-    () => openCallMediaFrameV1({ crypto, sealed: corrupted, material, senderRole: "initiator" }),
+    () => openCallMediaFrameV2({ crypto, sealed: corrupted, material, senderRole: "initiator" }),
     (error) => error.code === "authenticationFailed"
   );
   await assert.rejects(
-    () => openCallMediaFrameV1({ crypto, sealed, material, senderRole: "responder" }),
+    () => openCallMediaFrameV2({ crypto, sealed, material, senderRole: "responder" }),
     (error) => error.code === "authenticationFailed"
   );
 });
 
-test("call-v1 capability and content type remain explicit opt-ins", () => {
+test("call-v2 capability and content type remain explicit opt-ins", () => {
   const baseline = createProtocolCapabilityManifest();
-  assert.equal(supportsCallV1(baseline), false);
+  assert.equal(supportsCallV2(baseline), false);
   assert.equal(baseline.contentTypes.some(({ authority }) => authority === "org.noctweave.call"), false);
 
-  const enabled = enableCallV1(baseline);
-  assert.equal(supportsCallV1(enabled), true);
+  const enabled = enableCallV2(baseline);
+  assert.equal(supportsCallV2(enabled), true);
   assert.equal(enabled.modules.find(({ module }) => module === "nw.call").status, "experimental");
+  assert.deepEqual(enabled.modules.find(({ module }) => module === "nw.call").versions, [2]);
   assert.equal(enabled.contentTypes.some(({ authority, name }) =>
     authority === "org.noctweave.call" && name === "signal"), true);
 });
 
-test("call-v1 signal content is canonical, exact, and silent", async () => {
+test("call-v2 signal content is canonical, exact, and silent", async () => {
   const pending = await pendingOffer(testCrypto());
-  const content = createCallSignalEncodedContentV1(pending.offerSignal);
+  const content = createCallSignalEncodedContentV2(pending.offerSignal);
 
   assert.deepEqual(content.type, standardContentTypes.callSignal);
   assert.equal(content.disposition, "silent");
-  assert.deepEqual(decodeCallSignalEncodedContentV1(content), pending.offerSignal);
+  assert.deepEqual(decodeCallSignalEncodedContentV2(content), pending.offerSignal);
 
   const object = JSON.parse(Buffer.from(content.payload, "base64").toString("utf8"));
   object.futureField = true;
@@ -235,7 +248,7 @@ test("call-v1 signal content is canonical, exact, and silent", async () => {
     disposition: "silent"
   });
   assert.throws(
-    () => decodeCallSignalEncodedContentV1(unknown),
+    () => decodeCallSignalEncodedContentV2(unknown),
     /exactly its current protocol fields/
   );
 
@@ -247,15 +260,15 @@ test("call-v1 signal content is canonical, exact, and silent", async () => {
     disposition: "silent"
   });
   assert.throws(
-    () => decodeCallSignalEncodedContentV1(pretty),
+    () => decodeCallSignalEncodedContentV2(pretty),
     (error) => error.code === "nonCanonicalSignal"
   );
 });
 
-test("call-v1 state detects signal forks and accepts both connected acknowledgements", async () => {
+test("call-v2 state detects signal forks and accepts both connected acknowledgements", async () => {
   const crypto = testCrypto();
   const pending = await pendingOffer(crypto);
-  const state = await CallStateMachineV1.create({ crypto, offerSignal: pending.offerSignal, at: createdAt });
+  const state = await CallStateMachineV2.create({ crypto, offerSignal: pending.offerSignal, at: createdAt });
   const ringing = signal({ role: "responder", sequence: 1, kind: "ringing", at: answerAt });
   assert.equal(await state.apply(ringing, answerAt), "applied");
   assert.equal(await state.apply(ringing, answerAt), "exactReplay");
@@ -269,7 +282,7 @@ test("call-v1 state detects signal forks and accepts both connected acknowledgem
   });
   await assert.rejects(() => state.apply(fork, answerAt), (error) => error.code === "signalFork");
 
-  const answer = await answerCallOfferV1({
+  const answer = await answerCallOfferV2({
     crypto,
     offerSignal: pending.offerSignal,
     tracks: [{ trackID: 1, codecIdentifier: "opus" }],
@@ -288,30 +301,86 @@ test("call-v1 state detects signal forks and accepts both connected acknowledgem
   assert.equal(state.phase, "active");
 });
 
-test("call-v1 rejects unavailable or mismatched post-quantum suites", async () => {
+test("call-v2 rejects unavailable or mismatched post-quantum suites", async () => {
   await assert.rejects(
     () => pendingOffer(new WebCryptoPrimitives()),
     (error) => error.code === "pqcUnavailable"
   );
   const crypto = testCrypto();
-  crypto.profile = () => ({ kem: { algorithm: "ML-KEM-512" } });
+  crypto.profile = () => ({ kem: { algorithm: "ML-KEM-768" } });
   await assert.rejects(
     () => pendingOffer(crypto),
     (error) => error.code === "pqcUnavailable"
   );
 });
 
-test("call-v1 enforces payload and epoch bounds before decryption", async () => {
+test("call-v2 rejects legacy signal and media versions", async () => {
+  const { offerSignal } = await pendingOffer(testCrypto());
+  const content = createCallSignalEncodedContentV2(offerSignal);
+  assert.throws(() => decodeCallSignalEncodedContentV2({ ...content, type: { ...content.type, major: 1 } }),
+    (error) => error.code === "invalidSignal");
+  assert.throws(() => validateCallSignalV2({ ...offerSignal, version: 1 }),
+    (error) => error.code === "invalidSignal");
+  const sealed = await sealCallMediaFrameV2({
+    crypto: testCrypto(),
+    frame: { trackID: 1, timestamp: 0, flags: 0, payload: Uint8Array.of(1) },
+    material: fixedMaterial(), senderRole: "initiator", epoch: 0, sequence: 1, targetByteCount: 512
+  });
+  assert.throws(() => validateSealedCallMediaFrameV2({ ...sealed, version: 1 }),
+    (error) => error.code === "invalidMediaFrame");
+});
+
+test("call-v2 exchanges fresh real WASM keys in either Direct v5 peer direction", async (t) => {
+  const pair = await directV5SessionFixture();
+  const foreign = await directV5SessionFixture();
+  t.after(() => { pair.dispose(); foreign.dispose(); });
+  const pqc = await NoctweaveOQSWasmAdapter.fromFactoryForProfile(createOQSWasm, "ML-KEM-1024/ML-DSA-87");
+  const crypto = new NoctweaveCryptoSuite({ pqc });
+
+  for (const initiatorRole of ["initiator", "responder"]) {
+    const responderRole = initiatorRole === "initiator" ? "responder" : "initiator";
+    const initiator = pair[initiatorRole].sessionState;
+    const responder = pair[responderRole].sessionState;
+    const binding = await initiator.callRelationshipBinding(initiatorRole);
+    assert.equal(binding, await responder.callRelationshipBinding(initiatorRole));
+    assert.notEqual(binding, await initiator.callRelationshipBinding(responderRole));
+    const pending = await pendingOffer(crypto, binding);
+    const fresh = await pendingOffer(crypto, binding);
+    assert.notEqual(pending.offerSignal.offer.initiatorAgreementPublicKey,
+      fresh.offerSignal.offer.initiatorAgreementPublicKey);
+    await assert.rejects(() => responder.sealCallSignal(pending.offerSignal, initiatorRole),
+      (error) => error.code === "relationshipBindingMismatch");
+    const sentOffer = await initiator.sealCallSignal(pending.offerSignal, initiatorRole);
+    await assert.rejects(() => responder.open(sentOffer.wire), (error) => error.code === "payloadTypeMismatch");
+    await assert.rejects(() => responder.openCallSignal(sentOffer.wire, responderRole),
+      (error) => error.code === "relationshipBindingMismatch");
+    await assert.rejects(() => foreign[responderRole].sessionState.openCallSignal(sentOffer.wire, initiatorRole),
+      (error) => error.code === "bindingMismatch");
+    const receivedOffer = await responder.openCallSignal(sentOffer.wire, initiatorRole);
+    const answer = await answerCallOfferV2({
+      crypto, offerSignal: receivedOffer.signal,
+      tracks: [{ trackID: 1, codecIdentifier: "opus" }], selectedCandidateID: candidateID, at: answerAt
+    });
+    const sentAnswer = await receivedOffer.state.sealCallSignal(answer.answerSignal, initiatorRole);
+    const receivedAnswer = await sentOffer.state.openCallSignal(sentAnswer.wire, initiatorRole);
+    const accepted = await acceptCallAnswerV2({ crypto, pending, answerSignal: receivedAnswer.signal, at: answerAt });
+    assert.deepEqual(accepted.keyMaterial, answer.keyMaterial);
+    await assert.rejects(() => receivedOffer.state.openCallSignal(sentOffer.wire, initiatorRole),
+      (error) => error.code === "replay");
+  }
+});
+
+test("call-v2 enforces payload and epoch bounds before decryption", async () => {
   const crypto = testCrypto();
   const material = fixedMaterial();
   await assert.rejects(
-    () => sealCallMediaFrameV1({
+    () => sealCallMediaFrameV2({
       crypto,
       frame: {
         trackID: 1,
         timestamp: 0,
         flags: 0,
-        payload: new Uint8Array(noctweaveCallV1.maximumMediaPayloadBytes + 1)
+        payload: new Uint8Array(noctweaveCallV2.maximumMediaPayloadBytes + 1)
       },
       material,
       senderRole: "initiator",
@@ -321,8 +390,8 @@ test("call-v1 enforces payload and epoch bounds before decryption", async () => 
     (error) => error.code === "invalidMediaFrame"
   );
 
-  const receiver = new CallMediaReceiverV1({ material, remoteRole: "initiator" });
-  const skipped = await sealCallMediaFrameV1({
+  const receiver = new CallMediaReceiverV2({ material, remoteRole: "initiator" });
+  const skipped = await sealCallMediaFrameV2({
     crypto,
     frame: { trackID: 1, timestamp: 1, flags: 0, payload: Uint8Array.of(1) },
     material,
@@ -338,15 +407,38 @@ test("call-v1 enforces payload and epoch bounds before decryption", async () => 
   );
 });
 
-async function pendingOffer(crypto) {
-  return createPendingCallOfferV1({
+test("call-v2 reserves unique nonces and drops duplicate concurrent opens", async () => {
+  const crypto = testCrypto();
+  const material = fixedMaterial();
+  const sender = new CallMediaSenderV2({ material, role: "initiator" });
+  const receiver = new CallMediaReceiverV2({ material, remoteRole: "initiator" });
+  const frame = { trackID: 1, timestamp: 1, flags: 0, payload: Uint8Array.of(1) };
+  const send = () => sender.seal({ crypto, frame, targetByteCount: 512 });
+  const first = send();
+  const second = send();
+  sender.rotateEpoch();
+  const third = send();
+  const frames = await Promise.all([first, second, third]);
+  assert.deepEqual(frames.map(({ epoch, sequence }) => [epoch, sequence]), [[0, 1], [0, 2], [1, 1]]);
+  const open = (sealed) => receiver.open({ crypto, sealed });
+  const results = await Promise.allSettled([open(frames[0]), open(frames[0]), open(frames[1])]);
+  assert.equal(results.filter(({ status }) => status === "fulfilled").length, 2);
+  assert.equal(results.find(({ status }) => status === "rejected")?.reason.code, "replay");
+  await assert.rejects(() => open(frames[0]), (error) => error.code === "replay");
+  await assert.rejects(() => open(frames[1]), (error) => error.code === "replay");
+  assert.deepEqual(await open(frames[2]), frame);
+});
+
+async function pendingOffer(crypto, binding = relationshipBinding) {
+  return createPendingCallOfferV2({
     crypto,
     callID,
+    relationshipBinding: binding,
     tracks: [{
       trackID: 1,
       mediaKind: "audio",
       direction: "sendReceive",
-      codecs: [callCodecV1.opus]
+      codecs: [callCodecV2.opus]
     }],
     candidates: [candidate()],
     createdAt
@@ -366,16 +458,17 @@ function candidate() {
 function fixedMaterial() {
   return {
     callID,
-    transcriptDigest: base64(new Uint8Array(32).fill(0x11)),
-    rootKey: base64(new Uint8Array(32).fill(0x22))
+    transcriptDigest: base64(new Uint8Array(noctweaveCallV2.digestBytes).fill(0x11)),
+    rootKey: base64(new Uint8Array(noctweaveCallV2.rootKeyBytes).fill(0x22))
   };
 }
 
 function signal({ role, sequence, kind, at, candidate: transportCandidate = null }) {
   const created = new Date(at);
-  return validateCallSignalV1({
-    version: 1,
+  return validateCallSignalV2({
+    version: 2,
     callID,
+    relationshipBinding,
     senderRole: role,
     sequence,
     kind,
@@ -396,10 +489,10 @@ function testCrypto() {
     profile() {
       return {
         kem: {
-          algorithm: "ML-KEM-768",
-          publicKeyLength: 1_184,
-          secretKeyLength: 2_400,
-          ciphertextLength: 1_088,
+          algorithm: "ML-KEM-1024",
+          publicKeyLength: 1_568,
+          secretKeyLength: 3_168,
+          ciphertextLength: 1_568,
           sharedSecretLength: 32
         }
       };
@@ -412,26 +505,26 @@ function testCrypto() {
       randomSequence += 1;
       return result;
     },
-    sha256: (data) => webcrypto.sha256(data),
-    hkdfSha256: (input) => webcrypto.hkdfSha256(input),
+    sha384: (data) => webcrypto.sha384(data),
+    hkdfSha384: (input) => webcrypto.hkdfSha384(input),
     aesGcmEncrypt: (input) => webcrypto.aesGcmEncrypt(input),
     aesGcmDecrypt: (input) => webcrypto.aesGcmDecrypt(input),
     generateKemKeypair() {
       return {
-        publicKey: new Uint8Array(1_184).fill(0x31),
-        secretKey: new Uint8Array(2_400).fill(0x32)
+        publicKey: new Uint8Array(1_568).fill(0x31),
+        secretKey: new Uint8Array(3_168).fill(0x32)
       };
     },
     encapsulate(publicKey) {
-      assert.equal(publicKey.byteLength, 1_184);
+      assert.equal(publicKey.byteLength, 1_568);
       return {
-        ciphertext: new Uint8Array(1_088).fill(0x33),
+        ciphertext: new Uint8Array(1_568).fill(0x33),
         sharedSecret: new Uint8Array(32).fill(0x34)
       };
     },
     decapsulate(ciphertext, secretKey) {
-      assert.equal(ciphertext.byteLength, 1_088);
-      assert.equal(secretKey.byteLength, 2_400);
+      assert.equal(ciphertext.byteLength, 1_568);
+      assert.equal(secretKey.byteLength, 3_168);
       return new Uint8Array(32).fill(0x34);
     }
   };

@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import oqsFactory from "../wasm/dist/noctweave_oqs.js";
 import {
-  DurablePairwiseMessagingRuntimeV2,
   DurablePairwiseMessagingV2Error,
   EncryptedNoctweaveStore,
   MemoryNoctweaveStore,
@@ -11,11 +10,9 @@ import {
   NoctweaveRelayClient,
   NoctweaveWebClient,
   WebCryptoPrimitives,
-  addTestingPairwiseRouteV2,
   base64,
   canonicalJsonBytes,
   createContentTypeCapabilityV2,
-  createContactPairingInvitationV2,
   createEncodedContent,
   createLocalOpaqueReceiveRouteV2,
   createOpaqueReceiveRouteV2,
@@ -28,26 +25,34 @@ import {
   createOpaqueSendRouteV2,
   defaultContentTypeCapabilities,
   durablePairwiseMessagingV2,
-  encodeContactPairingInvitationV2,
   decodeContactPairingInvitationV2,
   derivePairwiseDirectV4Binding,
   opaqueRouteRecordDigestV2,
   opaqueRoutePacketAuthenticatedDataV2,
   opaqueRoutePacketOperationDigestV2,
-  prepareContactPairingParticipantV2,
   sealOpaqueRouteBundleV2,
   createOpaqueRouteProofNonceV2,
   makeOpaqueRouteSendAuthorizationV2,
   makeOpaqueRouteCreateRequestV2,
   makeOpaqueRouteTeardownRequestV2,
-  promoteProbedPairwiseRouteV2,
-  revokeDrainedPairwiseRouteV2,
-  renewPairwiseDirectV4PrekeyIfNeeded,
   swiftISODate,
   swiftUUID,
   teardownOpaqueReceiveRouteV2,
   validateOpaqueRouteSyncResponseV2
 } from "../src/index.js";
+import { DurablePairwiseMessagingRuntimeV2 } from "../src/durable-pairwise-messaging-v2.js";
+import {
+  addTestingPairwiseRouteV2,
+  promoteProbedPairwiseRouteV2,
+  revokeDrainedPairwiseRouteV2
+} from "../src/pairwise-opaque-route-v2.js";
+import {
+  createContactPairingInvitationV2,
+  encodeContactPairingInvitationV2,
+  prepareContactPairingParticipantV2
+} from "../src/contact-pairing-v2.js";
+import { renewPairwiseDirectV4PrekeyIfNeeded } from "../src/crypto/direct-v4.js";
+import { createBrowserV4ArchiveReader, NoctweaveBrowserMessagingServiceV2 } from "../client/messaging-service.js";
 import { runContactPairingConformanceV2 } from "../test-support/contact-pairing-conformance.js";
 
 const relayEndpoint = {
@@ -75,6 +80,32 @@ test("runtime refuses encrypted state without an independent relationship anchor
     relationship: fixture.alice,
     store: encryptedStore(new ToggleMemoryStore(), 21)
   }), /requires a relationship-local rollback anchor store/);
+});
+
+test("legacy archive reads existing anchored history without activating live delivery", async () => {
+  const fixture = await pairedFixture();
+  const backend = new ToggleMemoryStore();
+  const store = encryptedStore(backend, 27);
+  const runtime = runtimeFor({ fixture, relationship: fixture.alice, store });
+  const archive = runtimeFor({
+    fixture, relationship: fixture.alice, store,
+    relayClientFactory: () => { throw new Error("Archive cannot construct a relay client"); }
+  });
+  assert.deepEqual(await archive.readArchive(), { sent: [], received: [] });
+  assert.equal(backend.records.size, 0);
+  assert.equal(backend.testRelationshipAnchorStore.records.size, 0);
+
+  const sent = await runtime.prepareText({ text: "Previously sent", clientTransactionId: swiftUUID() });
+  await runtime.resumeOutbound();
+  await runtime.prepareText({ text: "Unsent", clientTransactionId: swiftUUID() });
+  const archiveRecord = structuredClone(await backend.get(stateKey(fixture.alice)));
+  const anchorKey = `${stateKey(fixture.alice)}:anchor`;
+  const archiveAnchor = structuredClone(backend.testRelationshipAnchorStore.records.get(anchorKey));
+  const history = await archive.readArchive();
+  assert.deepEqual(history.sent.map(({ event }) => event.id), [sent.event.id]);
+  assert.deepEqual(history.received, []);
+  assert.deepEqual(await backend.get(stateKey(fixture.alice)), archiveRecord);
+  assert.deepEqual(backend.testRelationshipAnchorStore.records.get(anchorKey), archiveAnchor);
 });
 
 test("secure anchor rejects rolled-back ciphertext and anchor generations", async () => {
@@ -598,8 +629,6 @@ test("attachment chunks persist before upload and restart downloads exact authen
     false
   );
 
-  const bobBackend = new SingleRelationshipStateMemoryStore(stateKey(fixture.bob));
-  const bobStore = encryptedStore(bobBackend, 32);
   let fetches = 0;
   const bobFactory = () => ({
     fetchAttachment: async ({ attachmentId, chunkIndex }) => {
@@ -609,11 +638,31 @@ test("attachment chunks persist before upload and restart downloads exact authen
       return structuredClone(chunk);
     }
   });
-  const bob = runtimeFor({
-    fixture,
-    relationship: fixture.bob,
-    store: bobStore,
-    relayClientFactory: bobFactory
+  const personaStore = encryptedStore(new MemoryNoctweaveStore(), 32);
+  const stateAnchorStoreFactory = async () => bobStore.testRelationshipAnchorStore;
+  const browser = new NoctweaveBrowserMessagingServiceV2({
+    crypto: fixture.crypto, pqc: fixture.pqc, store: personaStore,
+    stateAnchorStoreFactory, relayClientFactory: bobFactory
+  });
+  const bobStateKey = await browser.storageKey("messages", fixture.bob.relationshipID);
+  const bobBackend = new SingleRelationshipStateMemoryStore(bobStateKey);
+  const bobStore = encryptedStore(bobBackend, 32);
+  bobStore.testRelationshipAnchorStore.encryptedStateStoreBackend = bobBackend;
+  const bob = await browser.runtimeFor(fixture.bob);
+  let revokeBeforeReturn = false;
+  let plaintext;
+  const archive = createBrowserV4ArchiveReader({
+    crypto: {
+      async sha256(bytes) {
+        const digest = await fixture.crypto.sha256(bytes);
+        if (revokeBeforeReturn && bytes.byteLength === source.byteLength) plaintext = bytes;
+        return digest;
+      },
+      hkdfSha256: fixture.crypto.hkdfSha256.bind(fixture.crypto),
+      aesGcmDecrypt: fixture.crypto.aesGcmDecrypt.bind(fixture.crypto)
+    },
+    pqc: fixture.pqc, store: personaStore, stateAnchorStoreFactory,
+    assertUsable() { if (plaintext) throw new Error("Vault lease revoked"); }
   });
   await bob.open();
   const batch = await syncBatch({
@@ -631,27 +680,32 @@ test("attachment chunks persist before upload and restart downloads exact authen
   const listed = await bob.listReceived();
   assert.equal(Object.hasOwn(listed[0].projection, "_attachmentRuntime"), false);
   assert.equal(Object.hasOwn(listed[0].projection, "_attachmentChunks"), false);
+  const { timeline } = await archive.readArchive(fixture.bob);
+  assert.equal(timeline[0].eventID, listed[0].event.id);
+  assert.equal(timeline[0].contentKind, "attachment");
+  await assert.rejects(
+    () => archive.readArchivedAttachment(fixture.bob, prepared.event.id), { code: "attachmentNotCached" }
+  );
+  assert.equal(fetches, 0);
 
   const downloaded = await bob.downloadAttachment(prepared.event.id);
   assert.deepEqual(downloaded.bytes, source);
   assert.equal(fetches, 2);
-  assert.deepEqual([...bobBackend.records.keys()], [stateKey(fixture.bob)]);
+  assert.deepEqual([...bobBackend.records.keys()], [bobStateKey]);
   assert.equal(
-    (await bobStore.get(stateKey(fixture.bob))).receivedEvents[0]
+    (await bobStore.get(bobStateKey)).receivedEvents[0]
       .projection._attachmentChunks.length,
     2
   );
 
-  const reopened = runtimeFor({
-    fixture,
-    relationship: fixture.bob,
-    store: encryptedStore(bobBackend, 32),
-    relayClientFactory: () => ({
-      fetchAttachment: async () => { throw new Error("cached encrypted chunks were not reused"); }
-    })
-  });
-  const afterRestart = await reopened.downloadAttachment(prepared.event.id);
+  const committed = structuredClone(bobBackend.records);
+  const afterRestart = await archive.readArchivedAttachment(fixture.bob, prepared.event.id);
   assert.deepEqual(afterRestart.bytes, source);
+  revokeBeforeReturn = true;
+  await assert.rejects(() => archive.readArchivedAttachment(fixture.bob, prepared.event.id), /Vault lease revoked/);
+  assert.ok(plaintext?.every((byte) => byte === 0));
+  assert.deepEqual(bobBackend.records, committed);
+  assert.equal(fetches, 2);
   source.fill(0);
   downloaded.bytes.fill(0);
   afterRestart.bytes.fill(0);

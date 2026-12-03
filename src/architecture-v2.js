@@ -419,7 +419,7 @@ const knownModuleValues = [
   { module: "nw.opaque-route", versions: [2], status: "provisional" },
   { module: "nw.rendezvous-transport", versions: [2], status: "provisional" },
   { module: "nw.blobs", versions: [1], status: "provisional" },
-  { module: "nw.call", versions: [1], status: "experimental" },
+  { module: "nw.call", versions: [2], status: "experimental" },
   { module: "nw.groups", versions: [2], status: "experimental" },
   { module: "nw.wake", versions: [1], status: "experimental" },
   { module: "nw.federation", versions: [1], status: "provisional" },
@@ -523,7 +523,7 @@ export const standardContentTypes = Object.freeze({
   callSignal: createContentTypeId({
     authority: "org.noctweave.call",
     name: "signal",
-    major: 1,
+    major: 2,
     minor: 0
   }),
   attachment: createContentTypeId({ authority: "org.noctweave", name: "attachment", major: 1, minor: 0 }),

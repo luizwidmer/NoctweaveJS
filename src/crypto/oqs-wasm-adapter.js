@@ -1,6 +1,9 @@
 import { bytes } from "./webcrypto.js";
 import { parseExactJSON } from "../strict-json.js";
 
+const DEFAULT_PROFILE_NAME = "ML-KEM-768/ML-DSA-65";
+const PROFILE_1024_87_NAME = "ML-KEM-1024/ML-DSA-87";
+const PROFILE_1024_87_WASM_ID = 1;
 const DEFAULT_PROFILE = Object.freeze({
   kem: Object.freeze({
     algorithm: "ML-KEM-768",
@@ -14,6 +17,21 @@ const DEFAULT_PROFILE = Object.freeze({
     publicKeyLength: 1952,
     secretKeyLength: 4032,
     signatureLength: 3309
+  })
+});
+const PROFILE_1024_87 = Object.freeze({
+  kem: Object.freeze({
+    algorithm: "ML-KEM-1024",
+    publicKeyLength: 1568,
+    secretKeyLength: 3168,
+    ciphertextLength: 1568,
+    sharedSecretLength: 32
+  }),
+  signature: Object.freeze({
+    algorithm: "ML-DSA-87",
+    publicKeyLength: 2592,
+    secretKeyLength: 4896,
+    signatureLength: 4627
   })
 });
 const MAX_SIGNED_MESSAGE_BYTES = 512 * 1024;
@@ -40,18 +58,44 @@ export class OQSWasmError extends Error {
 
 export class NoctweaveOQSWasmAdapter {
   static async fromFactory(factory, options = {}) {
-    const module = await factory(options);
-    return new NoctweaveOQSWasmAdapter(module);
+    return NoctweaveOQSWasmAdapter.fromFactoryForProfile(factory, DEFAULT_PROFILE_NAME, options);
   }
 
-  constructor(module) {
+  static async verifierFromFactory(factory, options = {}) {
+    const verifier = new NoctweaveOQSWasmAdapter(await factory(options));
+    return Object.freeze({ verify: verifier.verify.bind(verifier) });
+  }
+
+  static async fromFactoryForProfile(factory, profile, options = {}) {
+    if (profile !== DEFAULT_PROFILE_NAME && profile !== PROFILE_1024_87_NAME) {
+      throw new OQSWasmError("Unsupported liboqs WASM profile");
+    }
+    const module = await factory(options);
+    return new NoctweaveOQSWasmAdapter(module, profile);
+  }
+
+  constructor(module, profileName = DEFAULT_PROFILE_NAME) {
     this.module = module;
     for (const name of REQUIRED_EXPORTS) {
       this.#requireFunction(name);
     }
-    this.#assertOk(this.module._noctweave_oqs_init(), "liboqs WASM initialization failed");
+    let expectedProfile;
+    if (profileName === DEFAULT_PROFILE_NAME) {
+      expectedProfile = DEFAULT_PROFILE;
+      this.#assertOk(this.module._noctweave_oqs_init(), "liboqs WASM initialization failed");
+    } else if (profileName === PROFILE_1024_87_NAME) {
+      expectedProfile = PROFILE_1024_87;
+      this.#requireFunction("_noctweave_oqs_init_profile");
+      this.#requireFunction("_noctweave_oqs_profile_json");
+      this.#assertOk(
+        this.module._noctweave_oqs_init_profile(PROFILE_1024_87_WASM_ID),
+        "liboqs WASM initialization failed"
+      );
+    } else {
+      throw new OQSWasmError("Unsupported liboqs WASM profile");
+    }
     const profile = this.#readProfile();
-    this.#assertExpectedProfile(profile);
+    this.#assertExpectedProfile(profile, expectedProfile);
     Object.defineProperty(this, "profileValue", {
       value: Object.freeze({
         kem: Object.freeze({ ...profile.kem }),
@@ -148,7 +192,7 @@ export class NoctweaveOQSWasmAdapter {
       );
       const signatureLength = this.#heapU32()[signatureLengthPtr >> 2];
       if (signatureLength !== profile.signatureLength) {
-        throw new OQSWasmError("liboqs returned an invalid ML-DSA-65 signature length");
+        throw new OQSWasmError(`liboqs returned an invalid ${profile.algorithm} signature length`);
       }
       signatureBuffer = result.signature;
       return signatureBuffer.slice(0, signatureLength);
@@ -327,12 +371,12 @@ export class NoctweaveOQSWasmAdapter {
     }
   }
 
-  #assertExpectedProfile(profile) {
+  #assertExpectedProfile(profile, expectedProfile) {
     for (const family of ["kem", "signature"]) {
       if (!profile || typeof profile[family] !== "object" || profile[family] === null) {
         throw new OQSWasmError(`WASM module is missing the ${family} profile`);
       }
-      for (const [name, expected] of Object.entries(DEFAULT_PROFILE[family])) {
+      for (const [name, expected] of Object.entries(expectedProfile[family])) {
         if (profile[family][name] !== expected) {
           throw new OQSWasmError(`WASM ${family} profile does not match Noctweave`);
         }

@@ -9,24 +9,26 @@ import {
   base64,
   canonicalJsonBytes,
   createApplicationWirePayloadV2,
-  createAuthenticatedRelationshipControlV2,
   createContentTypeId,
   createConversationEvent,
-  createPairwiseRouteSetV2,
   createOpaqueSendRouteV2,
   createRelationshipControlWirePayloadV2,
-  createRelationshipEndpointPrekeyUpdateV2,
   createRelationshipRouteProbeV2,
   createRelationshipRouteSetUpdateV2,
   createTextEncodedContent,
   decodeKnownRelationshipControlV2,
-  prepareContactPairingParticipantV2,
   relationshipControlDispositionV2,
   relationshipControlKindsV2,
   validateAuthenticatedRelationshipControlV2,
   validateWirePayloadV2,
   verifyAuthenticatedRelationshipControlV2
 } from "../src/index.js";
+import {
+  createAuthenticatedRelationshipControlV2,
+  createRelationshipEndpointPrekeyUpdateV2
+} from "../src/relationship-control-v2.js";
+import { createPairwiseRouteSetV2 } from "../src/pairwise-opaque-route-v2.js";
+import { prepareContactPairingParticipantV2 } from "../src/contact-pairing-v2.js";
 
 const relationshipID = "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE";
 const eventID = "11111111-2222-4333-8444-555555555555";

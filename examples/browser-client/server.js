@@ -175,8 +175,11 @@ async function proxyRelay(request, response) {
 
   const target = relayEndpointURL(parsedEndpoint, "/relay");
   const body = await readBody(request);
+  if (response.destroyed || response.closed) return;
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), proxyTimeoutMs);
+  const abortUpstream = () => controller.abort();
+  response.once("close", abortUpstream);
+  const timeout = setTimeout(abortUpstream, proxyTimeoutMs);
   try {
     const relayResponse = await fetch(target, {
       method: request.method,
@@ -195,8 +198,11 @@ async function proxyRelay(request, response) {
       bytes,
       relayResponse.headers.get("content-type") ?? "application/json; charset=utf-8"
     );
+  } catch (error) {
+    if (!response.destroyed && !response.closed) throw error;
   } finally {
     clearTimeout(timeout);
+    response.off("close", abortUpstream);
   }
 }
 

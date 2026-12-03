@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { BrowserView, BrowserWindow, PATHS, Utils } from "electrobun/bun";
 import type { NoctweaveDesktopRPC } from "../rpc.js";
 import { DesktopAttachmentExporter } from "./attachment-export.js";
-import { proxyRelayRequest } from "./relay-proxy.js";
+import { DesktopRelayProxy } from "./relay-proxy.js";
 import type { DesktopRelationshipStateStore } from "./relationship-state-store.js";
 
 const maximumWasmBytes = 2 * 1024 * 1024;
@@ -28,6 +28,7 @@ export async function startDesktopApplication({
   title: string;
 }) {
   const securityKeys = new DesktopSecurityKeyHost(join(PATHS.RESOURCES_FOLDER, "app", "security-keys", "NoctweaveSecurityKeyBridge"));
+  const relayProxy = new DesktopRelayProxy();
   const attachmentExporter = new DesktopAttachmentExporter({
     selectDirectory: async () => {
       const selected = await Utils.openFileDialog({
@@ -52,7 +53,8 @@ export async function startDesktopApplication({
         releaseSecurityKeyPresence: () => securityKeys.releasePresence(),
         securityKeyRequest: (request) => securityKeys.request(request),
         cancelSecurityKeyRequest: () => securityKeys.cancel(),
-        relayFetch: (request) => proxyRelayRequest(request),
+        reserveRelayFetch: () => relayProxy.reserve(),
+        relayFetch: (request) => relayProxy.fetch(request),
         authorizeAttachmentExport: (request) => attachmentExporter.authorize(request),
         writeAttachmentExport: (request) => attachmentExporter.write(request),
         relationshipStateCapability: () => relationshipStateStore.capabilityReport(),
@@ -61,7 +63,7 @@ export async function startDesktopApplication({
         commitRelationshipState: (request) => relationshipStateStore.commit(request),
         destroyRelationshipState: (request) => relationshipStateStore.destroy(request)
       },
-      messages: {}
+      messages: { cancelRelayFetch: (scope) => relayProxy.cancel(scope) }
     }
   });
 
@@ -82,5 +84,10 @@ export async function startDesktopApplication({
       y: 60
     }
   });
-  window.on("close", () => { securityKeys.cancel(); securityKeys.releasePresence(); securityKeys.stopWatchingAttached(); });
+  window.on("close", () => {
+    relayProxy.close();
+    securityKeys.cancel();
+    securityKeys.releasePresence();
+    securityKeys.stopWatchingAttached();
+  });
 }

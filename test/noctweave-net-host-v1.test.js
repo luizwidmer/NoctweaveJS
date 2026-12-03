@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  NoctweaveOQSWasmAdapter,
   NoctweaveRelayClient,
   WebCryptoPrimitives,
   base64,
@@ -8,9 +9,12 @@ import {
   noctweaveNetHostReleaseDigest,
   relayRequests,
   validateNoctweaveNetHostPutBody,
-  verifyNoctweaveNetHostingReceiptV1
+  verifyNoctweaveNetHostingReceiptV2
 } from "../src/index.js";
 
+import oqsFactory from "../wasm/dist/noctweave_oqs.js";
+
+const oqs = await NoctweaveOQSWasmAdapter.fromFactoryForProfile(oqsFactory, "ML-KEM-1024/ML-DSA-87");
 const encoder = new TextEncoder();
 
 test("Noctweave Net host put material is content-addressed, bounded, and random", async () => {
@@ -46,14 +50,8 @@ test("Noctweave Net host put material is content-addressed, bounded, and random"
 
 test("relay client hosts, verifies, checks, and releases exact Noctweave Net bytes", async () => {
   const primitives = new WebCryptoPrimitives();
-  const signingKey = await crypto.subtle.generateKey(
-    { name: "Ed25519" },
-    true,
-    ["sign", "verify"]
-  );
-  const signingPublicKey = new Uint8Array(
-    await crypto.subtle.exportKey("raw", signingKey.publicKey)
-  );
+  const signingKey = oqs.generateSigningKeypair();
+  const signingPublicKey = signingKey.publicKey;
   const payload = encoder.encode("<main id=\"root\"></main>");
   const calls = [];
   let releaseCapability;
@@ -64,7 +62,7 @@ test("relay client hosts, verifies, checks, and releases exact Noctweave Net byt
     switch (request.method) {
     case "put": {
       const receipt = await signedReceipt(
-        signingKey.privateKey,
+        signingKey.secretKey,
         signingPublicKey,
         request.body.objectID,
         payload.byteLength
@@ -73,7 +71,7 @@ test("relay client hosts, verifies, checks, and releases exact Noctweave Net byt
     }
     case "get": {
       const receipt = await signedReceipt(
-        signingKey.privateKey,
+        signingKey.secretKey,
         signingPublicKey,
         request.body.objectID,
         payload.byteLength
@@ -117,7 +115,21 @@ test("relay client hosts, verifies, checks, and releases exact Noctweave Net byt
 
   const fetched = await client.getNetHostObject(hosted.objectID);
   assert.deepEqual(fetched.payload, payload);
-  assert.equal(await verifyNoctweaveNetHostingReceiptV1(fetched.receipt), true);
+  assert.equal(await verifyNoctweaveNetHostingReceiptV2(fetched.receipt), true);
+  await assert.rejects(
+    verifyNoctweaveNetHostingReceiptV2({ ...fetched.receipt, version: 1 }),
+    /V2 ML-DSA-87/u
+  );
+  const { version, ...oldReceipt } = fetched.receipt;
+  await assert.rejects(
+    verifyNoctweaveNetHostingReceiptV2({
+      ...oldReceipt,
+      signatureAlgorithm: "Ed25519",
+      signingPublicKey: base64(new Uint8Array(32)),
+      signature: base64(new Uint8Array(64))
+    }),
+    /current protocol fields/u
+  );
 
   const presence = await client.hasNetHostObject(hosted.objectID);
   assert.equal(presence.present, true);
@@ -132,19 +144,13 @@ test("relay client hosts, verifies, checks, and releases exact Noctweave Net byt
 
 test("default client budget carries the maximum host object and rejects a forged put receipt", async () => {
   const primitives = new WebCryptoPrimitives();
-  const signingKey = await crypto.subtle.generateKey(
-    { name: "Ed25519" },
-    true,
-    ["sign", "verify"]
-  );
-  const signingPublicKey = new Uint8Array(
-    await crypto.subtle.exportKey("raw", signingKey.publicKey)
-  );
+  const signingKey = oqs.generateSigningKeypair();
+  const signingPublicKey = signingKey.publicKey;
   const payload = new Uint8Array(1_024 * 1_024);
   const fetch = async (_url, init) => {
     const request = JSON.parse(init.body);
     const receipt = await signedReceipt(
-      signingKey.privateKey,
+      signingKey.secretKey,
       signingPublicKey,
       request.body.objectID,
       payload.byteLength
@@ -167,12 +173,12 @@ test("default client budget carries the maximum host object and rejects a forged
     fetch: async (_url, init) => {
       const request = JSON.parse(init.body);
       const receipt = await signedReceipt(
-        signingKey.privateKey,
+        signingKey.secretKey,
         signingPublicKey,
         request.body.objectID,
         encoder.encode("forged").byteLength
       );
-      receipt.signature = base64(new Uint8Array(64));
+      receipt.signature = base64(new Uint8Array(4627));
       return response(relaySuccess(request, { receipt }));
     },
     authToken: "host-access-password",
@@ -188,23 +194,23 @@ async function signedReceipt(privateKey, publicKey, objectID, byteCount) {
   const storedAt = "2026-07-26T10:00:00Z";
   const expiresAt = "2026-07-26T11:00:00Z";
   const signingPayload = concatenate(
-    encoder.encode("org.noctweave.net/hosting-receipt/v1"),
+    encoder.encode("org.noctweave.net/hosting-receipt/v2"),
     Uint8Array.of(0),
     encoder.encode(objectID),
     uint64(byteCount),
     uint64(Date.parse(storedAt) / 1_000),
-    uint64(Date.parse(expiresAt) / 1_000)
+    uint64(Date.parse(expiresAt) / 1_000),
+    publicKey
   );
-  const signature = new Uint8Array(
-    await crypto.subtle.sign({ name: "Ed25519" }, privateKey, signingPayload)
-  );
+  const signature = oqs.sign(signingPayload, privateKey);
   return {
+    version: 2,
     objectID,
     byteCount,
     storedAt,
     expiresAt,
     signingPublicKey: base64(publicKey),
-    signatureAlgorithm: "Ed25519",
+    signatureAlgorithm: "ML-DSA-87",
     signature: base64(signature)
   };
 }

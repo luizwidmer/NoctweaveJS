@@ -9,10 +9,12 @@ import { privateHutchEnvironment } from "../scripts/private-hutch-home";
 import { requirePatchedBun } from "../scripts/require-patched-bun";
 
 test("desktop entrypoints reject vulnerable or unknown host Bun versions", () => {
-  expect(() => requirePatchedBun("1.3.14")).toThrow("1.4.4 or newer");
-  expect(() => requirePatchedBun("1.4.3")).toThrow("1.4.4 or newer");
-  expect(() => requirePatchedBun("1.4.4-canary.1")).toThrow("1.4.4 or newer");
-  expect(() => requirePatchedBun("1.4.4")).not.toThrow();
+  expect(() => requirePatchedBun("1.3.14")).toThrow("1.4.5 or newer");
+  expect(() => requirePatchedBun("1.4.3")).toThrow("1.4.5 or newer");
+  expect(() => requirePatchedBun("1.4.4")).toThrow("1.4.5 or newer");
+  expect(() => requirePatchedBun("1.4.5-canary.1")).toThrow("1.4.5 or newer");
+  expect(() => requirePatchedBun("1.4.5")).not.toThrow();
+  expect(() => requirePatchedBun("1.4.5+build.1")).not.toThrow();
   expect(() => requirePatchedBun("2.0.0")).not.toThrow();
 });
 
@@ -118,6 +120,7 @@ function releaseFixture(body: (options: Parameters<typeof verifyReleaseArchive>[
       archive: join(root, "payload.tar.zst"), update: join(root, "update.json"),
       wrapperMetadata: join(root, "wrapper", "metadata.json"),
       versionEntry: `${resources}/version.json`, buildEntry: `${resources}/build.json`,
+      clientEntry: `${resources}/app/views/mainview/index.html`,
       requiredEntries: [`${resources}/app/views/mainview/index.js`], expected,
     };
     const put = (path: string, value: string) => {
@@ -126,6 +129,7 @@ function releaseFixture(body: (options: Parameters<typeof verifyReleaseArchive>[
     };
     put(options.versionEntry, JSON.stringify({ ...expected, hash: "abc123", channel: "stable" }));
     put(options.buildEntry, JSON.stringify({ electrobunVersion: "2.0.5", runtimeVersions: { bun: "1.4.4" }, mainProcess: "bun", buildEnvironment: "stable" }));
+    put(options.clientEntry, '<!doctype html>\n<html lang="en" data-direct-release="v5-g2-only">');
     put(options.requiredEntries[0]!, "fresh bundled view");
     put("update.json", JSON.stringify({ ...expected, channel: "stable", hash: "abc123", artifact: { file: "payload.tar.zst" } }));
     put("wrapper/metadata.json", JSON.stringify({ ...expected, channel: "stable", hash: "abc123" }));
@@ -140,6 +144,17 @@ function releaseFixture(body: (options: Parameters<typeof verifyReleaseArchive>[
 
 test("v2 installer verifies its actual compressed app payload", () => releaseFixture((options) => {
   expect(() => verifyReleaseArchive(options)).not.toThrow();
+}));
+test("packaged desktop rejects an older or ambiguous Direct release marker", () => releaseFixture((options, root, publish) => {
+  for (const html of [
+    '<!doctype html>\n<html data-direct-release="legacy-preview">',
+    '<!doctype html>\n<html data-direct-release="v5-only">',
+    '<!doctype html>\n<html data-direct-release="v5-g2-only" data-direct-release="v5-only">'
+  ]) {
+    writeFileSync(join(root, options.clientEntry), html);
+    publish();
+    expect(() => verifyReleaseArchive(options)).toThrow("Direct v5 release floor");
+  }
 }));
 test("v2 payload must include the bundled application files", () => releaseFixture((options, root, publish) => {
   rmSync(join(root, options.requiredEntries[0]!)); publish();

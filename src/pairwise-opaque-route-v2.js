@@ -1427,7 +1427,7 @@ function validatePairwiseRelayEndpointV2(value) {
       value.directorySigningPublicKey !== null) {
     requireBase64(
       value.directorySigningPublicKey,
-      ML_DSA_PUBLIC_KEY_BYTES,
+      2_592,
       "Relay directory signing key"
     );
     relay.directorySigningPublicKey = value.directorySigningPublicKey;
